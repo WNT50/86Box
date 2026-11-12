@@ -73,7 +73,7 @@
 #define WD10_STATE_FORMAT_SEND  4
 #define WD10_STATE_SEEK_WAIT    5
 
-/* Time the watchdog allows for all four-byte ID fields of one sector
+/* Time the watchdog allows for the ID field of one sector
    during FORMAT TRACK. The initial seek overhead for the head to
    reach the track is now supplied by wd10_hdc_seek_delay(). */
 #define WD10_FORMAT_SECTOR      (1000 * TIMER_USEC)
@@ -227,6 +227,7 @@ struct wd10_t {
 
     uint32_t   xfers; /* sectors left in the current transfer */
     uint32_t   fmt_bytes;
+    uint32_t   fmt_bad;   /* sectors the host marked as bad blocks */
     uint32_t   lba_prev;
     uint32_t   sectors;
     int        state;
@@ -591,14 +592,17 @@ wd10_hdc_command(wd10_t *dev, uint8_t command)
 
             dev->lba_prev  = ((cyl * dev->hpc[dev->unit]) + dev->head) * dev->spt[dev->unit];
             dev->fmt_bytes = 0;
+            dev->fmt_bad   = 0;
             dev->sectors   = sectors;
             dev->status   |= WD10_ST_BUSY;
             dev->state     = WD10_STATE_FORMAT_SEEK;
 
             wd10_hdc_led(dev, 1);
 
-            /* A seek, and then the host supplies one four byte ID per sector
-               through the data register while DRQ is up. */
+            /* A seek, and then the host supplies the per-sector ID data
+               through the data register while DRQ is up: two bytes per
+               sector, the Bad Block Mark and the logical sector number
+               (WD2010 data sheet, format command). */
             timer_set_delay_u64(&dev->timer,
                                 wd10_hdc_seek_delay(dev, dev->lba_prev, 0,
                                                     HDD_OP_SEEK));
@@ -646,11 +650,15 @@ wd10_hdc_command(wd10_t *dev, uint8_t command)
 static void
 wd10_hdc_finish_format(wd10_t *dev)
 {
+    wd_hdc_log("FMT done: sectors=%u bytes=%u bad=%u\n", dev->sectors, dev->fmt_bytes, dev->fmt_bad);
     dev->fmt_bytes = 0;
+    dev->fmt_bad   = 0;
     dev->state    = WD10_STATE_IDLE;
     dev->status  &= ~(WD10_ST_BUSY | WD10_ST_DRQ);
 
-    memset(dev->buf, 0xe5, SECTOR_SIZE);
+    /* Data fields the host did not supply are filled with FF (WD2010 data
+       sheet, format command). */
+    memset(dev->buf, 0xff, SECTOR_SIZE);
 
     for (uint32_t s = 0; s < dev->sectors; s++) {
         if (hdd_image_write(dev->hdd_num[dev->unit], dev->lba_prev + s, 1, dev->buf) < 0) {
@@ -698,7 +706,7 @@ wd10_hdc_callback(void *priv)
 
         case WD10_STATE_FORMAT_SEEK:
             /* The head is over the track: request the ID of the first sector
-               and let the host stream four bytes per sector through the data
+               and let the host stream two bytes per sector through the data
                register. The watchdog covers hosts that ignore DRQ. */
             dev->fmt_bytes = 0;
             dev->buf_ptr   = 0;
@@ -768,11 +776,16 @@ static void
 wd10_hdc_write_data(wd10_t *dev, uint8_t val)
 {
     if (dev->state == WD10_STATE_FORMAT_SEND) {
-        /* Four ID bytes per sector arrive in one burst; the IDs themselves
-           do not matter here because the sector numbers follow the track. */
+        /* Two bytes per sector: the Bad Block Mark first (00 normal, 80
+           bad), then the logical sector number. */
+        if (!(dev->fmt_bytes & 1)) {
+            if (val & 0x80)
+                dev->fmt_bad++;
+        }
+
         dev->fmt_bytes++;
 
-        if (dev->fmt_bytes >= (dev->sectors << 2)) {
+        if (dev->fmt_bytes >= (dev->sectors << 1)) {
             timer_disable(&dev->timer);
             wd10_hdc_finish_format(dev);
         }
@@ -1570,16 +1583,14 @@ wd15_format_start(wd15_t *dev, wd15_drive_t *drive, int bad)
     return wd15_program(dev, 0x50);
 }
 
-/* Hand over the IDs the chip is waiting for.  This board sends four bytes
-   per sector: the Bad Block flag first, then the logical sector number. */
+/* Hand over the IDs the chip is waiting for: two bytes per sector, the Bad
+   Block Mark first, then the logical sector number. */
 static void
 wd15_format_feed(wd15_t *dev)
 {
     for (int s = 0; s < dev->count; s++) {
         wd10_write(dev->wd, WD10_REG_DATA, dev->bad ? 0x80 : 0x00);
         wd10_write(dev->wd, WD10_REG_DATA, (uint8_t) (s + 1));
-        wd10_write(dev->wd, WD10_REG_DATA, 0x00);
-        wd10_write(dev->wd, WD10_REG_DATA, 0x00);
     }
 }
 
