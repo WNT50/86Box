@@ -300,11 +300,13 @@ typedef struct wd15_t {
     int buff_cnt;
 
     wd10_t *wd;        /* WD1010/WD2010 chip, NULL when the board runs its own state machine */
-    uint8_t xfer_chip; /* data register is served by the chip instead of buff[] */
+    uint8_t xfer_reg; /* bytes come from the chip's data register (DRQ stream)
+                         rather than straight out of the sector buffer */
     uint8_t hs3;       /* board-driven head bit 3 */
 
     wd15_drive_t drives[MFM_NUM];  /* the attached drives */
-    uint8_t      buff[SECTOR_SIZE + 4]; /* sector buffer RAM (+ ECC bytes) */
+    uint8_t     *buff; /* the chip's sector buffer; the board has no RAM of
+                          its own (WD11C00 manual: one 1K RAM, four pages) */
 } wd15_t;
 
 /* Supported drives table for the boards without a BIOS-set geometry. */
@@ -1493,7 +1495,7 @@ wd15_chip_callback(wd15_t *dev)
     st = wd10_read(dev->wd, WD10_REG_STATUS);
 
     if (st & WD10_ST_DRQ) {
-        dev->xfer_chip = 1;
+        dev->xfer_reg = 1;
         dev->buff_pos  = 0;
         dev->buff_cnt  = SECTOR_SIZE;
 
@@ -1544,7 +1546,7 @@ wd15_chip_callback(wd15_t *dev)
         return;
     }
 
-    dev->xfer_chip = 0;
+    dev->xfer_reg = 0;
     ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
     ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
 
@@ -2100,7 +2102,7 @@ wd15_read(uint16_t port, void *priv)
                     break;
 
                 case WD15_BUS_OUT:
-                    ret = dev->xfer_chip ? wd10_read(dev->wd, WD10_REG_DATA)
+                    ret = dev->xfer_reg ? wd10_read(dev->wd, WD10_REG_DATA)
                                          : dev->buff[dev->buff_pos];
                     dev->buff_pos++;
                     if (dev->buff_pos == dev->buff_cnt) {
@@ -2108,7 +2110,7 @@ wd15_read(uint16_t port, void *priv)
                         dev->buff_cnt = 0;
                         dev->status   = WD15_STAT_BSY;
                         dev->state    = WD15_BUS_POLL;
-                        if (!dev->xfer_chip)
+                        if (!dev->xfer_reg)
                             dev->phase = WD15_PHASE_BLOCK_DONE;
                         wd15_hold(dev);
                     }
@@ -2163,7 +2165,7 @@ wd15_write(uint16_t port, uint8_t val, void *priv)
                     break;
 
                 case WD15_BUS_IN: /* data */
-                    if (dev->xfer_chip)
+                    if (dev->xfer_reg)
                         wd10_write(dev->wd, WD10_REG_DATA, val);
                     else
                         dev->buff[dev->buff_pos] = val;
@@ -2173,7 +2175,7 @@ wd15_write(uint16_t port, uint8_t val, void *priv)
                         dev->buff_cnt = 0;
                         dev->status   = WD15_STAT_BSY;
                         dev->state    = WD15_BUS_POLL;
-                        if (!dev->xfer_chip)
+                        if (!dev->xfer_reg)
                             dev->phase = WD15_PHASE_BLOCK_DONE;
                         wd15_hold(dev);
                     }
@@ -2186,7 +2188,7 @@ wd15_write(uint16_t port, uint8_t val, void *priv)
 
         case 1: /* controller reset */
             dev->status    = 0x00;
-            dev->xfer_chip = 0;
+            dev->xfer_reg = 0;
             if (dev->wd != NULL)
                 wd10_reset(dev->wd);
             break;
@@ -2196,7 +2198,7 @@ wd15_write(uint16_t port, uint8_t val, void *priv)
             dev->buff_pos  = 0;
             dev->buff_cnt  = sizeof(dev->command);
             dev->state     = WD15_BUS_COMMAND;
-            dev->xfer_chip = 0;
+            dev->xfer_reg = 0;
             break;
 
         case 3: /* DMA/IRQ enable register */
@@ -2557,8 +2559,10 @@ wd15_init(const device_t *info)
             wcfg.unit[d].tracks  = dev->drives[d].tracks;
         }
 
-        if (ok)
-            dev->wd = wd10_create(&wcfg);
+        if (ok) {
+            dev->wd   = wd10_create(&wcfg);
+            dev->buff = wd10_buffer(dev->wd);
+        }
     }
 
     return dev;
