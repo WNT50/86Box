@@ -35,6 +35,13 @@ enum {
     WD10_REG_STATUS
 };
 
+/* Status register bits. */
+#define WD10_ST_ERR  0x01
+#define WD10_ST_DRQ  0x08
+#define WD10_ST_SC   0x10
+#define WD10_ST_RDY  0x40
+#define WD10_ST_BUSY 0x80
+
 typedef struct {
     uint8_t variant; /* 0 = WD1010, 1 = WD2010 */
     int     units;
@@ -54,5 +61,10 @@ extern void    wd10_reset(wd10_t *dev);
 extern void    wd10_write(wd10_t *dev, int reg, uint8_t val);
 extern uint8_t wd10_read(wd10_t *dev, int reg);
 extern uint8_t *wd10_buffer(wd10_t *dev);
+
+/* HS3: the fourth head bit. It never reaches the chip itself; the board
+   drives it straight onto the drive interface. The model needs it to
+   compute the sector address. */
+extern void    wd10_set_hs3(wd10_t *dev, int level);
 
 #endif /*EMU_HDC_ST506_WD10_H*/
