@@ -55,10 +55,15 @@
 #define WD10_CMD_SEEK           0x70
 #define WD10_CMD_DIAGS          0x90
 
-/* Error register bits. */
-#define WD10_ERR_AC             0x04
-#define WD10_ERR_ID             0x10
-#define WD10_ERR_BB             0x80
+/* Error register bits, WD1010/WD2010 data sheet (1986 handbook 3-119).
+   These are bit conditions in the chip, not the codes the host sees. */
+#define WD10_ERR_DAM            0x01 /* data address mark not found */
+#define WD10_ERR_TK0            0x02 /* track 000 not found */
+#define WD10_ERR_AC             0x04 /* aborted command */
+#define WD10_ERR_ID             0x10 /* ID field not found */
+#define WD10_ERR_CRC            0x20 /* CRC error on the ID or data field */
+#define WD10_ERR_UNC            0x40 /* uncorrectable data (ECC) */
+#define WD10_ERR_BB             0x80 /* bad block detected */
 
 /* Mechanism states. */
 #define WD10_STATE_IDLE         0
@@ -124,12 +129,15 @@
 /* Group 0: drive errors. */
 #define WD15_ERR_WR_FAULT       0x03 /* write fault */
 #define WD15_ERR_NOT_READY      0x04 /* drive not ready */
-#define WD15_ERR_NOT_AVAILABLE  0x09 /* drive not available */
+#define WD15_ERR_TRACK0         0x06 /* track 0 not found */
+#define WD15_ERR_NOT_AVAILABLE  0x09 /* drive not available (vendor code) */
 
 /* Group 1: controller errors. */
 #define WD15_ERR_UNC_ERR        0x11 /* uncorrectable data */
+#define WD15_ERR_DAM            0x12 /* data address mark not found */
 #define WD15_ERR_SEEK_ERROR     0x15 /* seek error- cyl not found */
-#define WD15_ERR_NO_RECOVERY    0x1f /* recovery mode not avail */
+#define WD15_ERR_BAD_TRACK      0x19 /* track flagged bad */
+#define WD15_ERR_NO_RECOVERY    0x1f /* recovery mode not avail (vendor code) */
 
 /* Group 2: command errors. */
 #define WD15_ERR_BAD_COMMAND    0x20 /* invalid command */
@@ -1159,6 +1167,33 @@ wd15_finish_error(wd15_t *dev, uint8_t err)
     wd15_finish(dev);
 }
 
+/* Translate the chip's error register into the completion code the WD1015
+   returns to the host.  The chip only reports bit conditions; turning them
+   into the host codes of WD1002S-WX2 table 5-5 is the buffer manager's job,
+   and passing the raw bits on gave the host codes that table does not
+   define. */
+static uint8_t
+wd15_chip_error(uint8_t chip)
+{
+    if (chip & WD10_ERR_UNC)
+        return WD15_ERR_UNC_ERR;       /* 11h uncorrectable data */
+    if (chip & WD10_ERR_CRC)
+        return WD15_ERR_SEEK_ERROR;    /* 15h CRC error on the ID field */
+    if (chip & WD10_ERR_ID)
+        return WD15_ERR_SEEK_ERROR;    /* 15h ID field not found */
+    if (chip & WD10_ERR_TK0)
+        return WD15_ERR_TRACK0;        /* 06h track 0 not found */
+    if (chip & WD10_ERR_DAM)
+        return WD15_ERR_DAM;           /* 12h data address mark not found */
+    if (chip & WD10_ERR_AC)
+        return WD15_ERR_BAD_COMMAND;   /* 20h invalid command */
+    if (chip & WD10_ERR_BB)
+        return WD15_ERR_BAD_TRACK;     /* 19h track flagged bad */
+
+    /* The chip raised ERR without a bit this model understands. */
+    return WD15_ERR_UNC_ERR;
+}
+
 /* ---- geometry conversion ---- */
 
 static int
@@ -1470,7 +1505,7 @@ wd15_chip_callback(wd15_t *dev)
     ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
 
     if (st & WD10_ST_ERR)
-        wd15_finish_error(dev, wd10_read(dev->wd, WD10_REG_ERROR));
+        wd15_finish_error(dev, wd15_chip_error(wd10_read(dev->wd, WD10_REG_ERROR)));
     else {
         wd15_sync(dev);
         wd15_finish(dev);
