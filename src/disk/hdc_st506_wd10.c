@@ -130,7 +130,6 @@
 #define WD15_ERR_WR_FAULT       0x03 /* write fault */
 #define WD15_ERR_NOT_READY      0x04 /* drive not ready */
 #define WD15_ERR_TRACK0         0x06 /* track 0 not found */
-#define WD15_ERR_NOT_AVAILABLE  0x09 /* drive not available (vendor code) */
 
 /* Group 1: controller errors. */
 #define WD15_ERR_UNC_ERR        0x11 /* uncorrectable data */
@@ -2004,42 +2003,31 @@ wd15_cmd_ctrlr_diag(wd15_t *dev)
 
 typedef struct wd15_op_t {
     uint8_t opcode;
+    uint8_t on_chip; /* executed by the WD1010/WD2010, not by the board */
     void  (*run)(wd15_t *dev);
 } wd15_op_t;
 
 static const wd15_op_t wd15_ops[] = {
-    { WD15_CMD_TEST_DRIVE_READY,  wd15_cmd_test_ready  },
-    { WD15_CMD_STATUS,            wd15_cmd_status      },
-    { WD15_CMD_FORMAT_DRIVE,      wd15_cmd_format_drive },
-    { WD15_CMD_VERIFY,            wd15_cmd_verify      },
-    { WD15_CMD_FORMAT_TRACK,      wd15_cmd_format_track },
-    { WD15_CMD_FORMAT_BAD_TRACK,  wd15_cmd_format_track },
-    { WD15_CMD_SPECIFY,           wd15_cmd_specify     },
-    { WD15_CMD_READ_ECC_BURST_LEN, wd15_cmd_read_ecc_burst },
-    { WD15_CMD_READ_BUFFER,       wd15_cmd_read_buffer },
-    { WD15_CMD_WRITE_BUFFER,      wd15_cmd_write_buffer },
-    { WD15_CMD_RAM_DIAGNOSTIC,    wd15_cmd_ram_diag    },
-    { WD15_CMD_CTRLR_DIAGNOSTIC,  wd15_cmd_ctrlr_diag  }
+    /* The four commands the board hands straight to the chip (WD1003-WA2
+       5.2: Restore, Seek, Read, Write).  Format Track also runs on the
+       chip, but the board's format loop issues it per track. */
+    { WD15_CMD_RECALIBRATE,      1, NULL                },
+    { WD15_CMD_READ,             1, NULL                },
+    { WD15_CMD_WRITE,            1, NULL                },
+    { WD15_CMD_SEEK,             1, NULL                },
+    { WD15_CMD_TEST_DRIVE_READY, 0, wd15_cmd_test_ready  },
+    { WD15_CMD_STATUS,           0, wd15_cmd_status      },
+    { WD15_CMD_FORMAT_DRIVE,     0, wd15_cmd_format_drive },
+    { WD15_CMD_VERIFY,           0, wd15_cmd_verify      },
+    { WD15_CMD_FORMAT_TRACK,     0, wd15_cmd_format_track },
+    { WD15_CMD_FORMAT_BAD_TRACK, 0, wd15_cmd_format_track },
+    { WD15_CMD_SPECIFY,          0, wd15_cmd_specify     },
+    { WD15_CMD_READ_ECC_BURST_LEN, 0, wd15_cmd_read_ecc_burst },
+    { WD15_CMD_READ_BUFFER,      0, wd15_cmd_read_buffer },
+    { WD15_CMD_WRITE_BUFFER,     0, wd15_cmd_write_buffer },
+    { WD15_CMD_RAM_DIAGNOSTIC,   0, wd15_cmd_ram_diag    },
+    { WD15_CMD_CTRLR_DIAGNOSTIC, 0, wd15_cmd_ctrlr_diag  }
 };
-
-/* Disks are driven by the WD1010/WD2010 on the boards that carry one;
-   everything else runs in the board state machine. */
-static int
-wd15_on_chip(const wd15_t *dev)
-{
-    if (dev->wd == NULL)
-        return 0;
-
-    switch (dev->command[0]) {
-        case WD15_CMD_READ:
-        case WD15_CMD_WRITE:
-        case WD15_CMD_SEEK:
-        case WD15_CMD_RECALIBRATE:
-            return 1;
-        default:
-            return 0;
-    }
-}
 
 static void
 wd15_callback(void *priv)
@@ -2062,16 +2050,20 @@ wd15_callback(void *priv)
     if (dev->command[0] != WD15_CMD_STATUS)
         dev->err_bv = 0x00;
 
-    if (wd15_on_chip(dev)) {
-        wd15_chip_callback(dev);
-        return;
-    }
-
     for (size_t i = 0; i < sizeof(wd15_ops) / sizeof(wd15_ops[0]); i++) {
-        if (wd15_ops[i].opcode == dev->command[0]) {
-            wd15_ops[i].run(dev);
+        if (wd15_ops[i].opcode != dev->command[0])
+            continue;
+
+        if (wd15_ops[i].on_chip) {
+            if (dev->wd != NULL)
+                wd15_chip_callback(dev);
+            else
+                wd15_finish_error(dev, WD15_ERR_BAD_COMMAND);
             return;
         }
+
+        wd15_ops[i].run(dev);
+        return;
     }
 
     wd_hdc_log("ST506: unknown command:\n");
@@ -2413,7 +2405,7 @@ wd15_init(const device_t *info)
             break;
 
         case WD15_TYPE_WD1002A_WX1: /* Western Digital WD1002A-WX1 (MFM) */
-            dev->nr_err = WD15_ERR_NOT_AVAILABLE;
+            dev->nr_err = WD15_ERR_NOT_READY;
             fn          = WD1002A_WX1_BIOS_FILE;
             /* The switches are read in reverse: 0 = closed, 1 = open.
                Both open means MFM, 17 sectors per track. */
@@ -2427,12 +2419,12 @@ wd15_init(const device_t *info)
 
         case WD15_TYPE_WD1002A_WX1_NOBIOS: /* Western Digital WD1002A-WX1 (MFM, No BIOS) */
             /* Supported base addresses: 320h, 324h, 328h, 32Ch. */
-            dev->nr_err = WD15_ERR_NOT_AVAILABLE;
+            dev->nr_err = WD15_ERR_NOT_READY;
             fn          = NULL;
             break;
 
         case WD15_TYPE_WD1004A_WX1: /* Western Digital WD1004A-WX1 (MFM) */
-            dev->nr_err = WD15_ERR_NOT_AVAILABLE;
+            dev->nr_err = WD15_ERR_NOT_READY;
             fn          = WD1004A_WX1_BIOS_FILE;
             /* The switches are read in reverse: 0 = closed, 1 = open.
                Both open means MFM, 17 sectors per track. */
@@ -2445,7 +2437,7 @@ wd15_init(const device_t *info)
             break;
 
         case WD15_TYPE_WD1002A_27X: /* Western Digital WD1002A-27X (RLL) */
-            dev->nr_err = WD15_ERR_NOT_AVAILABLE;
+            dev->nr_err = WD15_ERR_NOT_READY;
             fn          = WD1002A_27X_BIOS_FILE;
             /* The switches are read in reverse: 0 = closed, 1 = open.
                Both closed means translate 26 sectors per track to 17,
@@ -2460,7 +2452,7 @@ wd15_init(const device_t *info)
             break;
 
         case WD15_TYPE_WD1004_27X: /* Western Digital WD1004-27X (RLL) */
-            dev->nr_err = WD15_ERR_NOT_AVAILABLE;
+            dev->nr_err = WD15_ERR_NOT_READY;
             fn          = WD1004_27X_BIOS_FILE;
             /* The switches are read in reverse: 0 = closed, 1 = open.
                Both closed means translate 26 sectors per track to 17,
@@ -2475,7 +2467,7 @@ wd15_init(const device_t *info)
             break;
 
         case WD15_TYPE_WD1004A_27X: /* Western Digital WD1004A-27X (RLL) */
-            dev->nr_err = WD15_ERR_NOT_AVAILABLE;
+            dev->nr_err = WD15_ERR_NOT_READY;
             fn          = WD1004A_27X_BIOS_FILE;
             /* The switches are read in reverse: 0 = closed, 1 = open.
                Both closed means translate 26 sectors per track to 17,
