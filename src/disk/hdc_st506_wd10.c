@@ -1480,21 +1480,6 @@ wd15_chip_callback(wd15_t *dev)
 /* ---- sector transfer helpers ---- */
 
 /* Account for the access time of a transfer and raise DRQ. */
-static void
-wd15_dma_start(wd15_t *dev, wd15_drive_t *drive, off64_t addr, int write, int first)
-{
-    double seek_us;
-
-    if (!(dev->irq_dma & WD15_DMA_ENA))
-        return;
-
-    seek_us = hdd_seek_get_time(&hdd[drive->hdd_num], (uint32_t) addr,
-                                write ? HDD_OP_WRITE : HDD_OP_READ, first, 0.0);
-    timer_advance_u64(&dev->timer, (uint64_t) (seek_us * TIMER_USEC));
-    dma_set_drq(dev->dma, 1);
-}
-
-/* Move the sector buffer to the host over the DMA channel. */
 static int
 wd15_dma_out(wd15_t *dev, const char *what)
 {
@@ -1531,49 +1516,6 @@ wd15_dma_in(wd15_t *dev, const char *what)
 
 /* Fetch one sector into the buffer and arm the read transfer. */
 static int
-wd15_read_sector(wd15_t *dev, wd15_drive_t *drive, off64_t addr, int first)
-{
-    if (hdd_image_read(drive->hdd_num, addr, 1, (uint8_t *) dev->buff) < 0) {
-        dev->error = WD15_ERR_UNC_ERR;
-        return 0;
-    }
-
-    dev->buff_pos = 0;
-    dev->buff_cnt = SECTOR_SIZE;
-    dev->status   = WD15_STAT_BSY | WD15_STAT_IO | WD15_STAT_REQ;
-    wd15_dma_start(dev, drive, addr, 0, first);
-    dev->state = WD15_BUS_OUT;
-    dev->phase = WD15_PHASE_XFER;
-
-    return 1;
-}
-
-/* Arm the write transfer. */
-static void
-wd15_write_setup(wd15_t *dev, wd15_drive_t *drive, off64_t addr, int first)
-{
-    dev->buff_pos = 0;
-    dev->buff_cnt = SECTOR_SIZE;
-    dev->status   = WD15_STAT_BSY | WD15_STAT_REQ;
-    wd15_dma_start(dev, drive, addr, 1, first);
-    dev->state = WD15_BUS_IN;
-    dev->phase = WD15_PHASE_XFER;
-}
-
-/* Store the buffer into the image. */
-static int
-wd15_write_sector(wd15_t *dev, wd15_drive_t *drive, off64_t addr)
-{
-    if (hdd_image_write(drive->hdd_num, addr, 1, (uint8_t *) dev->buff) < 0) {
-        dev->error = WD15_ERR_UNC_ERR;
-        return 0;
-    }
-
-    return 1;
-}
-
-/* Zero one track in the image. */
-static int
 wd15_format_track(wd15_t *dev, wd15_drive_t *drive)
 {
     off64_t addr;
@@ -1598,39 +1540,6 @@ wd15_cmd_test_ready(wd15_t *dev)
     if (!drive->present)
         wd15_error(dev, dev->nr_err);
     wd15_finish(dev);
-}
-
-static void
-wd15_cmd_recalibrate(wd15_t *dev)
-{
-    wd15_drive_t *drive = &dev->drives[dev->drive_sel];
-
-    switch (dev->phase) {
-        case WD15_PHASE_START:
-            wd_hdc_log("ST506: RECALIBRATE(%i) [%i]\n",
-                       dev->drive_sel, drive->present);
-            if (!drive->present) {
-                wd15_finish_error(dev, dev->nr_err);
-            } else {
-                double seek_us = hdd_seek_get_time(&hdd[drive->hdd_num], 0, HDD_OP_SEEK, 0, 0.0);
-                timer_advance_u64(&dev->timer, (uint64_t) (seek_us * TIMER_USEC));
-
-                hdd_audio_seek(&hdd[drive->hdd_num], 0);
-                hdd[drive->hdd_num].cur_cylinder = 0;
-
-                dev->cylinder   = 0;
-                drive->cylinder = dev->cylinder;
-                dev->phase      = WD15_PHASE_DONE;
-            }
-            break;
-
-        case WD15_PHASE_DONE:
-            wd15_finish(dev);
-            break;
-
-        default:
-            break;
-    }
 }
 
 static void
@@ -1777,175 +1686,6 @@ wd15_cmd_format_track(wd15_t *dev)
 
         case WD15_PHASE_BLOCK_DONE:
             ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
-            wd15_finish(dev);
-            break;
-
-        default:
-            break;
-    }
-}
-
-static void
-wd15_cmd_read(wd15_t *dev)
-{
-    wd15_drive_t *drive = &dev->drives[dev->drive_sel];
-    off64_t       addr;
-
-    switch (dev->phase) {
-        case WD15_PHASE_START:
-            (void) get_chs(dev, drive);
-            wd_hdc_log("ST506: READ(%i, %i/%i/%i, %i)\n",
-                       dev->drive_sel, dev->cylinder,
-                       dev->head, dev->sector, dev->count);
-
-            if (!get_sector(dev, drive, &addr)) {
-                wd15_finish_error(dev, dev->error);
-                return;
-            }
-            ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 1);
-
-            if (!wd15_read_sector(dev, drive, addr, 0)) {
-                wd15_finish_error(dev, dev->error);
-                return;
-            }
-            break;
-
-        case WD15_PHASE_XFER:
-            if (!wd15_dma_out(dev, "WD15_CMD_READ")) {
-                wd15_finish_error(dev, WD15_ERR_NO_RECOVERY);
-                return;
-            }
-            dma_set_drq(dev->dma, 0);
-            wd15_delay(dev);
-            dev->state = WD15_BUS_POLL;
-            dev->phase = WD15_PHASE_BLOCK_DONE;
-            break;
-
-        case WD15_PHASE_BLOCK_DONE:
-            if (--dev->count == 0) {
-                ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
-                wd15_finish(dev);
-                break;
-            }
-
-            next_sector(dev, drive);
-
-            if (!get_sector(dev, drive, &addr)) {
-                ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
-                wd15_finish_error(dev, dev->error);
-                return;
-            }
-
-            if (!wd15_read_sector(dev, drive, addr, 1)) {
-                ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
-                wd15_finish_error(dev, dev->error);
-                return;
-            }
-            break;
-
-        default:
-            break;
-    }
-}
-
-static void
-wd15_cmd_write(wd15_t *dev)
-{
-    wd15_drive_t *drive = &dev->drives[dev->drive_sel];
-    off64_t       addr;
-
-    switch (dev->phase) {
-        case WD15_PHASE_START:
-            (void) get_chs(dev, drive);
-            wd_hdc_log("ST506: WRITE(%i, %i/%i/%i, %i)\n",
-                       dev->drive_sel, dev->cylinder,
-                       dev->head, dev->sector, dev->count);
-
-            if (!get_sector(dev, drive, &addr)) {
-                wd15_finish_error(dev, WD15_ERR_BAD_PARAMETER);
-                return;
-            }
-
-            ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 1);
-            wd15_write_setup(dev, drive, addr, 0);
-            break;
-
-        case WD15_PHASE_XFER:
-            if (!wd15_dma_in(dev, "WD15_CMD_WRITE")) {
-                wd15_finish_error(dev, WD15_ERR_NO_RECOVERY);
-                return;
-            }
-
-            dma_set_drq(dev->dma, 0);
-            wd15_delay(dev);
-            dev->state = WD15_BUS_POLL;
-            dev->phase = WD15_PHASE_BLOCK_DONE;
-            break;
-
-        case WD15_PHASE_BLOCK_DONE:
-            if (!get_sector(dev, drive, &addr)) {
-                ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
-                wd15_finish_error(dev, dev->error);
-                return;
-            }
-
-            if (!wd15_write_sector(dev, drive, addr)) {
-                ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
-                wd15_finish_error(dev, dev->error);
-                return;
-            }
-
-            if (--dev->count == 0) {
-                ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
-                wd15_finish(dev);
-                break;
-            }
-
-            next_sector(dev, drive);
-            wd15_write_setup(dev, drive, addr, 1);
-            break;
-
-        default:
-            break;
-    }
-}
-
-static void
-wd15_cmd_seek(wd15_t *dev)
-{
-    wd15_drive_t *drive = &dev->drives[dev->drive_sel];
-    off64_t       addr;
-    int           val;
-
-    switch (dev->phase) {
-        case WD15_PHASE_START:
-            wd_hdc_log("ST506: RECALIBRATE(%i) [%i]\n",
-                       dev->drive_sel, drive->present);
-            if (!drive->present) {
-                wd15_finish_error(dev, dev->nr_err);
-            } else {
-                val = get_chs(dev, drive);
-
-                if (val) {
-                    if (get_sector(dev, drive, &addr)) {
-                        double seek_us = hdd_seek_get_time(&hdd[drive->hdd_num], addr, HDD_OP_SEEK, 0, 0.0);
-                        timer_advance_u64(&dev->timer, (uint64_t) (seek_us * TIMER_USEC));
-
-                        uint16_t new_cylinder = (uint16_t) dev->cylinder;
-                        hdd_audio_seek(&hdd[drive->hdd_num], new_cylinder);
-                        hdd[drive->hdd_num].cur_cylinder = new_cylinder;
-
-                        dev->phase = WD15_PHASE_DONE;
-                    } else {
-                        wd15_finish_error(dev, WD15_ERR_BAD_PARAMETER);
-                    }
-                } else {
-                    wd15_finish_error(dev, WD15_ERR_SEEK_ERROR);
-                }
-            }
-            break;
-
-        case WD15_PHASE_DONE:
             wd15_finish(dev);
             break;
 
@@ -2106,15 +1846,11 @@ typedef struct wd15_op_t {
 
 static const wd15_op_t wd15_ops[] = {
     { WD15_CMD_TEST_DRIVE_READY,  wd15_cmd_test_ready  },
-    { WD15_CMD_RECALIBRATE,       wd15_cmd_recalibrate },
     { WD15_CMD_STATUS,            wd15_cmd_status      },
     { WD15_CMD_FORMAT_DRIVE,      wd15_cmd_format_drive },
     { WD15_CMD_VERIFY,            wd15_cmd_verify      },
     { WD15_CMD_FORMAT_TRACK,      wd15_cmd_format_track },
     { WD15_CMD_FORMAT_BAD_TRACK,  wd15_cmd_format_track },
-    { WD15_CMD_READ,              wd15_cmd_read        },
-    { WD15_CMD_WRITE,             wd15_cmd_write       },
-    { WD15_CMD_SEEK,              wd15_cmd_seek        },
     { WD15_CMD_SPECIFY,           wd15_cmd_specify     },
     { WD15_CMD_READ_ECC_BURST_LEN, wd15_cmd_read_ecc_burst },
     { WD15_CMD_READ_BUFFER,       wd15_cmd_read_buffer },
