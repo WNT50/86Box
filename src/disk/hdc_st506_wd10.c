@@ -61,9 +61,9 @@
 #define WD10_ERR_TK0            0x02 /* track 000 not found */
 #define WD10_ERR_AC             0x04 /* aborted command */
 #define WD10_ERR_ID             0x10 /* ID field not found */
-#define WD10_ERR_CRC            0x20 /* CRC error on the ID or data field */
-#define WD10_ERR_UNC            0x40 /* uncorrectable data (ECC) */
-#define WD10_ERR_BB             0x80 /* bad block detected */
+#define WD10_ERR_DATA           0x40 /* CRC or ECC error in the data field
+                                        (bit 5 is reserved and always 0) */
+#define WD10_ERR_BB             0x80 /* ID field carried a Bad Block Mark */
 
 /* Mechanism states. */
 #define WD10_STATE_IDLE         0
@@ -228,6 +228,8 @@ struct wd10_t {
     uint32_t   xfers; /* sectors left in the current transfer */
     uint32_t   fmt_bytes;
     uint32_t   fmt_bad;   /* sectors the host marked as bad blocks */
+    uint8_t   *bad_map[MFM_NUM]; /* Bad Block Marks recorded in the ID fields */
+    uint32_t   bad_bits[MFM_NUM];
     uint32_t   lba_prev;
     uint32_t   sectors;
     int        state;
@@ -599,7 +601,10 @@ wd10_hdc_command(wd10_t *dev, uint8_t command)
 
             wd10_hdc_led(dev, 1);
 
-            /* A seek, and then the host supplies the per-sector ID data
+            /* The sector number register holds the Gap 1/3 length while the
+               format runs (data sheet); the image model has no gaps, so it
+               is accepted and ignored.
+               A seek, and then the host supplies the per-sector ID data
                through the data register while DRQ is up: two bytes per
                sector, the Bad Block Mark and the logical sector number
                (WD2010 data sheet, format command). */
@@ -686,10 +691,23 @@ wd10_hdc_callback(void *priv)
             dev->state   = WD10_STATE_IDLE;
             dev->status &= ~WD10_ST_BUSY;
 
+            /* A sector whose ID field carries a Bad Block Mark reports the
+               detect bit instead of data; the host maps it and does not
+               retry (WD1002S-WX2 table 5-5, code 19). */
+            if ((dev->bad_map[dev->unit] != NULL) &&
+                (dev->lba_prev < dev->bad_bits[dev->unit]) &&
+                (dev->bad_map[dev->unit][dev->lba_prev >> 3] & (1 << (dev->lba_prev & 7)))) {
+                dev->status |= WD10_ST_ERR;
+                dev->errors  = WD10_ERR_DATA;
+                dev->xfers   = 0;
+                wd10_hdc_led_off();
+                break;
+            }
+
             if (hdd_image_read(dev->hdd_num[dev->unit], dev->lba_prev, 1, dev->buf) < 0) {
                 wd_hdc_log("WD10 HDC: read error at LBA %u\n", dev->lba_prev);
                 dev->status |= WD10_ST_ERR;
-                dev->errors  = WD10_ERR_BB;
+                dev->errors  = WD10_ERR_DATA;
                 dev->xfers   = 0;
                 wd10_hdc_led_off();
                 break;
@@ -779,8 +797,14 @@ wd10_hdc_write_data(wd10_t *dev, uint8_t val)
         /* Two bytes per sector: the Bad Block Mark first (00 normal, 80
            bad), then the logical sector number. */
         if (!(dev->fmt_bytes & 1)) {
-            if (val & 0x80)
+            if (val & 0x80) {
+                uint32_t lba = dev->lba_prev + (dev->fmt_bytes >> 1);
+
                 dev->fmt_bad++;
+
+                if ((lba < dev->bad_bits[dev->unit]) && (dev->bad_map[dev->unit] != NULL))
+                    dev->bad_map[dev->unit][lba >> 3] |= (uint8_t) (1 << (lba & 7));
+            }
         }
 
         dev->fmt_bytes++;
@@ -807,7 +831,7 @@ wd10_hdc_write_data(wd10_t *dev, uint8_t val)
         if (hdd_image_write(dev->hdd_num[dev->unit], dev->lba_prev, 1, dev->buf) < 0) {
             wd_hdc_log("WD10 HDC: write error at LBA %u\n", dev->lba_prev);
             dev->status |= WD10_ST_ERR;
-            dev->errors  = WD10_ERR_BB;
+            dev->errors  = WD10_ERR_DATA;
             dev->xfers   = 0;
             return;
         }
@@ -874,6 +898,10 @@ wd10_create(const wd10_config_t *cfg)
         dev->spt[unit]     = cfg->unit[unit].spt;
         dev->hpc[unit]     = cfg->unit[unit].hpc;
 
+        dev->bad_bits[unit] = cfg->unit[unit].tracks * cfg->unit[unit].hpc *
+                              cfg->unit[unit].spt;
+        dev->bad_map[unit]  = (uint8_t *) calloc(1, (dev->bad_bits[unit] + 7) / 8);
+
         wd_hdc_log("WD10 HDC: unit %i: hdd %i (%u/%u/%u)\n",
                      unit, cfg->unit[unit].hdd_num, cfg->unit[unit].tracks,
                      cfg->unit[unit].hpc, cfg->unit[unit].spt);
@@ -890,6 +918,9 @@ void
 wd10_destroy(wd10_t *dev)
 {
     timer_disable(&dev->timer);
+
+    for (uint8_t unit = 0; unit < MFM_NUM; unit++)
+        free(dev->bad_map[unit]);
 
     free(dev);
 }
@@ -1190,10 +1221,8 @@ wd15_finish_error(wd15_t *dev, uint8_t err)
 static uint8_t
 wd15_chip_error(uint8_t chip)
 {
-    if (chip & WD10_ERR_UNC)
-        return WD15_ERR_UNC_ERR;       /* 11h uncorrectable data */
-    if (chip & WD10_ERR_CRC)
-        return WD15_ERR_SEEK_ERROR;    /* 15h CRC error on the ID field */
+    if (chip & WD10_ERR_DATA)
+        return WD15_ERR_UNC_ERR;       /* 11h CRC/ECC error in the data field */
     if (chip & WD10_ERR_ID)
         return WD15_ERR_SEEK_ERROR;    /* 15h ID field not found */
     if (chip & WD10_ERR_TK0)
