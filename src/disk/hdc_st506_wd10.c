@@ -289,6 +289,8 @@ typedef struct wd15_t {
     int     head;
     int     cylinder;
     int     count;
+    int     left;  /* sectors still to verify */
+    uint8_t bad;   /* format marks every sector as a bad block */
     uint8_t compl; /* current request completion code */
 
     int buff_pos; /* pointers to the RAM buffer */
@@ -1549,18 +1551,36 @@ wd15_dma_in(wd15_t *dev, const char *what)
     return 1;
 }
 
-/* Fetch one sector into the buffer and arm the read transfer. */
-static int
-wd15_format_track(wd15_t *dev, wd15_drive_t *drive)
-{
-    off64_t addr;
+/* ---- formatting and verification ------------------------------------ */
 
-    if (!get_sector(dev, drive, &addr))
+/* Start a Format Track on the chip for the track the cylinder and head
+   registers name.  The chip writes the ID and data fields itself (WD2010
+   data sheet, format command) and asks the board for the per-sector ID
+   bytes once the head is there. */
+static int
+wd15_format_start(wd15_t *dev, wd15_drive_t *drive, int bad)
+{
+    if ((dev->cylinder >= drive->tracks) || (dev->head >= drive->hpc))
         return 0;
 
-    hdd_image_zero(drive->hdd_num, addr, drive->cfg_spt);
+    dev->sector = 0;
+    dev->count  = drive->spt;
+    dev->bad    = bad ? 1 : 0;
 
-    return 1;
+    return wd15_program(dev, 0x50);
+}
+
+/* Hand over the IDs the chip is waiting for.  This board sends four bytes
+   per sector: the Bad Block flag first, then the logical sector number. */
+static void
+wd15_format_feed(wd15_t *dev)
+{
+    for (int s = 0; s < dev->count; s++) {
+        wd10_write(dev->wd, WD10_REG_DATA, dev->bad ? 0x80 : 0x00);
+        wd10_write(dev->wd, WD10_REG_DATA, (uint8_t) (s + 1));
+        wd10_write(dev->wd, WD10_REG_DATA, 0x00);
+        wd10_write(dev->wd, WD10_REG_DATA, 0x00);
+    }
 }
 
 /* ---- command handling ---- */
@@ -1607,43 +1627,91 @@ wd15_cmd_status(wd15_t *dev)
     }
 }
 
+/* FORMAT DRIVE / FORMAT TRACK / FORMAT BAD TRACK.  The chip formats one
+   track; a whole drive walks the heads and cylinders and waits 20 ms per
+   track, the timing the previous board-level implementation used. */
 static void
-wd15_cmd_format_drive(wd15_t *dev)
+wd15_cmd_format(wd15_t *dev, int whole, int bad)
 {
     wd15_drive_t *drive = &dev->drives[dev->drive_sel];
-    off64_t       addr;
-    uint32_t      capac;
+    uint8_t       st;
 
     switch (dev->phase) {
         case WD15_PHASE_START:
-            (void) get_chs(dev, drive);
-            wd_hdc_log("ST506: FORMAT_DRIVE(%i) interleave=%i\n",
-                       dev->drive_sel, dev->command[4]);
-            ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 1);
-            wd15_delay(dev);
-            dev->phase = WD15_PHASE_XFER;
-            break;
-
-        case WD15_PHASE_XFER: /* wrong, but works */
-            if (!get_sector(dev, drive, &addr)) {
-                ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
-                wd15_finish_error(dev, dev->error);
+            if (!drive->present) {
+                wd15_finish_error(dev, dev->nr_err);
                 return;
             }
 
-            /* FIXME: should be drive->capac, not ->spt */
-            capac = (drive->tracks - 1) * drive->hpc * drive->spt;
-            hdd_image_zero(drive->hdd_num, addr, capac);
+            if (whole) {
+                (void) get_chs_format(dev, drive);
+                dev->cylinder = 0;
+                dev->head     = 0;
+            } else
+                (void) get_chs_format(dev, drive);
 
-            /* Wait 20msec per cylinder. */
-            wd15_delay_ms(dev, 20);
+            wd_hdc_log("ST506: FORMAT_%s(%i, %i/%i, %i sectors)\n",
+                       whole ? "DRIVE" : (bad ? "BAD_TRACK" : "TRACK"),
+                       dev->drive_sel, dev->cylinder, dev->head, drive->spt);
+            ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 1);
 
-            dev->phase = WD15_PHASE_BLOCK_DONE;
+            if (!wd15_format_start(dev, drive, bad)) {
+                ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
+                wd15_finish_error(dev, WD15_ERR_ILLEGAL_ADDR);
+                return;
+            }
+
+            dev->phase = WD15_PHASE_XFER;
+            wd15_hold(dev);
             break;
 
-        case WD15_PHASE_BLOCK_DONE:
-            ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
-            wd15_finish(dev);
+        case WD15_PHASE_XFER:
+            st = wd10_read(dev->wd, WD10_REG_STATUS);
+
+            if (st & WD10_ST_DRQ) {
+                wd15_format_feed(dev);
+                wd15_hold(dev);
+                break;
+            }
+
+            if (st & WD10_ST_BUSY) {
+                wd15_hold(dev);
+                break;
+            }
+
+            if (st & WD10_ST_ERR) {
+                ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
+                wd15_finish_error(dev, wd15_chip_error(wd10_read(dev->wd, WD10_REG_ERROR)));
+                return;
+            }
+
+            if (!whole) {
+                ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
+                wd15_finish(dev);
+                return;
+            }
+
+            /* Next track of the drive: heads within a cylinder first. */
+            if (++dev->head >= drive->hpc) {
+                dev->head = 0;
+                dev->cylinder++;
+            }
+
+            if (dev->cylinder >= drive->tracks) {
+                ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
+                wd15_sync(dev);
+                wd15_finish(dev);
+                return;
+            }
+
+            if (!wd15_format_start(dev, drive, bad)) {
+                ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
+                wd15_finish_error(dev, WD15_ERR_ILLEGAL_ADDR);
+                return;
+            }
+
+            wd15_delay_ms(dev, 20);
+            wd15_hold(dev);
             break;
 
         default:
@@ -1652,37 +1720,88 @@ wd15_cmd_format_drive(wd15_t *dev)
 }
 
 static void
+wd15_cmd_format_drive(wd15_t *dev)
+{
+    wd15_cmd_format(dev, 1, 0);
+}
+
+/* READ VERIFY: WD1015-only command, the chip has no verify opcode, so the
+   board reads each sector through the chip and throws the data away; the
+   chip's CRC/ECC check is what the command verifies. */
+static void
 wd15_cmd_verify(wd15_t *dev)
 {
     wd15_drive_t *drive = &dev->drives[dev->drive_sel];
-    off64_t       addr;
+    uint8_t       st;
 
     switch (dev->phase) {
         case WD15_PHASE_START:
-            (void) get_chs(dev, drive);
-            wd_hdc_log("ST506: VERIFY(%i, %i/%i/%i, %i)\n",
-                       dev->drive_sel, dev->cylinder,
-                       dev->head, dev->sector, dev->count);
+            if (!drive->present) {
+                wd15_finish_error(dev, dev->nr_err);
+                return;
+            }
+
+            if (!get_chs(dev, drive)) {
+                wd15_finish_error(dev, WD15_ERR_ILLEGAL_ADDR);
+                return;
+            }
+
+            dev->left = dev->count ? dev->count : 256;
+            dev->count = 1;
+
+            wd_hdc_log("ST506: VERIFY(%i, %i/%i/%i, %i sectors)\n",
+                       dev->drive_sel, dev->cylinder, dev->head,
+                       dev->sector, dev->left);
             ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 1);
-            wd15_delay(dev);
+
+            if (!wd15_program(dev, 0x20)) {
+                ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
+                wd15_finish_error(dev, WD15_ERR_BAD_PARAMETER);
+                return;
+            }
+
             dev->phase = WD15_PHASE_XFER;
+            wd15_hold(dev);
             break;
 
         case WD15_PHASE_XFER:
-            if (dev->count-- == 0) {
-                ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
-                wd15_finish(dev);
+            st = wd10_read(dev->wd, WD10_REG_STATUS);
+
+            if (st & WD10_ST_DRQ) {
+                for (int i = 0; i < SECTOR_SIZE; i++)
+                    (void) wd10_read(dev->wd, WD10_REG_DATA);
+                wd15_hold(dev);
+                break;
             }
 
-            if (!get_sector(dev, drive, &addr)) {
+            if (st & WD10_ST_BUSY) {
+                wd15_hold(dev);
+                break;
+            }
+
+            if (st & WD10_ST_ERR) {
                 ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
-                wd15_finish_error(dev, dev->error);
+                wd15_finish_error(dev, wd15_chip_error(wd10_read(dev->wd, WD10_REG_ERROR)));
+                return;
+            }
+
+            if (--dev->left <= 0) {
+                ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
+                wd15_sync(dev);
+                wd15_finish(dev);
                 return;
             }
 
             next_sector(dev, drive);
+            dev->count = 1;
 
-            wd15_delay(dev);
+            if (!wd15_program(dev, 0x20)) {
+                ui_sb_update_icon(SB_HDD | HDD_BUS_MFM, 0);
+                wd15_finish_error(dev, WD15_ERR_BAD_PARAMETER);
+                return;
+            }
+
+            wd15_hold(dev);
             break;
 
         default:
@@ -1693,40 +1812,7 @@ wd15_cmd_verify(wd15_t *dev)
 static void
 wd15_cmd_format_track(wd15_t *dev)
 {
-    wd15_drive_t *drive = &dev->drives[dev->drive_sel];
-
-    switch (dev->phase) {
-        case WD15_PHASE_START:
-            (void) get_chs_format(dev, drive);
-            wd_hdc_log("ST506: FORMAT_%sTRACK(%i, %i/%i)\n",
-                       (dev->command[0] == WD15_CMD_FORMAT_BAD_TRACK) ? "BAD_" : "",
-                       dev->drive_sel, dev->cylinder, dev->head);
-            ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 1);
-            wd15_delay(dev);
-            dev->phase = WD15_PHASE_XFER;
-            break;
-
-        case WD15_PHASE_XFER: /* wrong, but works */
-            if (!wd15_format_track(dev, drive)) {
-                ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
-                wd15_finish_error(dev, dev->error);
-                return;
-            }
-
-            /* Wait 20 msec per cylinder. */
-            wd15_delay_ms(dev, 20);
-
-            dev->phase = WD15_PHASE_BLOCK_DONE;
-            break;
-
-        case WD15_PHASE_BLOCK_DONE:
-            ui_sb_update_icon_write(SB_HDD | HDD_BUS_MFM, 0);
-            wd15_finish(dev);
-            break;
-
-        default:
-            break;
-    }
+    wd15_cmd_format(dev, 0, dev->command[0] == WD15_CMD_FORMAT_BAD_TRACK);
 }
 
 static void
