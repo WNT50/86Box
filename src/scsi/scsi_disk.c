@@ -113,6 +113,12 @@ static void scsi_disk_mode_sense_load(scsi_disk_t *dev);
 
 static void scsi_disk_init(scsi_disk_t *dev);
 
+static uint32_t
+scsi_disk_block_size(const scsi_disk_t *dev)
+{
+    return (dev->block_len == 256u) ? 256u : 512u;
+}
+
 #ifdef ENABLE_SCSI_DISK_LOG
 int scsi_disk_do_log = ENABLE_SCSI_DISK_LOG;
 
@@ -153,8 +159,11 @@ scsi_disk_init(scsi_disk_t *dev)
             dev->drv->bus_mode |= 2;
         if (dev->drv->bus_type < HDD_BUS_SCSI)
             dev->drv->bus_mode |= 1;
-        scsi_disk_log(dev->log, "Bus type %i, bus mode %i\n",
-                      dev->drv->bus_type, dev->drv->bus_mode);
+        dev->block_len = (dev->drv->bus_type == HDD_BUS_SCSI) ? hdd_image_get_sector_size(dev->id) : 512u;
+        if ((dev->block_len != 256u) && (dev->block_len != 512u))
+            dev->block_len = 512u;
+        scsi_disk_log(dev->log, "Bus type %i, bus mode %i, block size %u\n",
+                      dev->drv->bus_type, dev->drv->bus_mode, dev->block_len);
 
         dev->sense[0] = 0xf0;
         dev->sense[7] = 10;
@@ -316,8 +325,9 @@ uint32_t
 scsi_disk_mode_sense(const scsi_disk_t *dev, uint8_t *buf, uint32_t pos,
                      uint8_t page, const uint8_t block_descriptor_len)
 {
-    int           size  = hdd_image_get_last_sector(dev->id);
-    const uint8_t pgctl = (page >> 6) & 3;
+    const int      size      = hdd_image_get_last_sector(dev->id);
+    const uint32_t block_len = scsi_disk_block_size(dev);
+    const uint8_t  pgctl     = (page >> 6) & 3;
 
     page &= 0x3f;
 
@@ -327,9 +337,9 @@ scsi_disk_mode_sense(const scsi_disk_t *dev, uint8_t *buf, uint32_t pos,
         buf[pos++] = (size >> 8) & 0xff;
         buf[pos++] = size & 0xff;
         buf[pos++] = 0; /* Reserved. */
-        buf[pos++] = 0; /* Block length (0x200 = 512 bytes). */
-        buf[pos++] = 2;
-        buf[pos++] = 0;
+        buf[pos++] = (block_len >> 16) & 0xff;
+        buf[pos++] = (block_len >> 8) & 0xff;
+        buf[pos++] = block_len & 0xff;
     }
 
     for (uint8_t pg = 1; pg < 0x41; pg++) {
@@ -368,8 +378,8 @@ scsi_disk_update_request_length(scsi_disk_t *dev, int len, const int block_len)
         case 0x2a:
         case 0xa8:
         case 0xaa:
-            /* Round it to the nearest 2048 bytes. */
-            dev->max_transfer_len = (dev->max_transfer_len >> 9) << 9;
+            /* Round it down to a whole number of logical blocks. */
+            dev->max_transfer_len = (dev->max_transfer_len / block_len) * block_len;
 
             /* Make sure total length is not bigger than sum of the lengths of
                all the requested blocks. */
@@ -782,6 +792,7 @@ static int
 scsi_disk_blocks(scsi_disk_t *dev, int32_t *len, const int out)
 {
     const uint32_t medium_size = hdd_image_get_last_sector(dev->id) + 1;
+    const uint32_t block_len   = scsi_disk_block_size(dev);
 
     int ret = 1;
     *len    = 0;
@@ -796,7 +807,7 @@ scsi_disk_blocks(scsi_disk_t *dev, int32_t *len, const int out)
             scsi_disk_lba_out_of_range(dev);
             ret = 0;
         } else {
-            *len    = dev->requested_blocks << 9;
+            *len    = dev->requested_blocks * block_len;
 
             /* Transfer the whole request in one image call. If that fails,
                redo it one sector at a time below, so the error is reported
@@ -810,13 +821,13 @@ scsi_disk_blocks(scsi_disk_t *dev, int32_t *len, const int out)
             else for (int i = 0; i < dev->requested_blocks; i++) {
                 if (out) {
                     if (hdd_image_write(dev->id, dev->sector_pos, 1, dev->temp_buffer +
-                                        (i << 9)) < 0) {
+                                        ((size_t) i * block_len)) < 0) {
                         scsi_disk_log(dev->log, "scsi_disk_blocks(): Error writing data\n");
                         scsi_disk_write_error(dev);
                         ret = -1;
                     }
                 } else if (hdd_image_read(dev->id, dev->sector_pos, 1, dev->temp_buffer +
-                                          (i << 9)) < 0) {
+                                          ((size_t) i * block_len)) < 0) {
                     scsi_disk_log(dev->log, "scsi_disk_blocks(): Error reading data\n");
                     scsi_disk_read_error(dev);
                     ret = -1;
@@ -1131,7 +1142,7 @@ scsi_disk_command(scsi_common_t *sc, const uint8_t *cdb)
         case GPCMD_READ_10:
         case GPCMD_READ_12:
             scsi_disk_set_phase(dev, SCSI_PHASE_DATA_IN);
-            alloc_length = 512;
+            alloc_length = scsi_disk_block_size(dev);
 
             switch (cdb[0]) {
                 case GPCMD_READ_6:
@@ -1176,7 +1187,7 @@ scsi_disk_command(scsi_common_t *sc, const uint8_t *cdb)
                 dev->drv->seek_len = dev->sector_len;
 
                 const int ret = scsi_disk_blocks(dev, &alloc_length, 0);
-                alloc_length  = dev->requested_blocks * 512;
+                alloc_length  = dev->requested_blocks * scsi_disk_block_size(dev);
 
                 if (ret > 0) {
                     dev->requested_blocks = max_len;
@@ -1184,7 +1195,7 @@ scsi_disk_command(scsi_common_t *sc, const uint8_t *cdb)
 
                     scsi_disk_set_buf_len(dev, BufLen, (int32_t *) &dev->packet_len);
 
-                    scsi_disk_data_command_finish(dev, alloc_length, 512,
+                    scsi_disk_data_command_finish(dev, alloc_length, scsi_disk_block_size(dev),
                                                   alloc_length, 0);
 
                     ui_sb_update_icon(SB_HDD | dev->drv->bus_type, dev->packet_status != PHASE_COMPLETE);
@@ -1220,7 +1231,7 @@ scsi_disk_command(scsi_common_t *sc, const uint8_t *cdb)
         case GPCMD_WRITE_12:
         case GPCMD_WRITE_AND_VERIFY_12:
             scsi_disk_set_phase(dev, SCSI_PHASE_DATA_OUT);
-            alloc_length = 512;
+            alloc_length = scsi_disk_block_size(dev);
 
             switch (cdb[0]) {
                 case GPCMD_VERIFY_6:
@@ -1275,11 +1286,12 @@ scsi_disk_command(scsi_common_t *sc, const uint8_t *cdb)
                     scsi_disk_buf_alloc(dev, dev->packet_len);
 
                     dev->requested_blocks = max_len;
-                    dev->packet_len       = max_len << 9;
+                    dev->packet_len       = max_len * scsi_disk_block_size(dev);
 
                     scsi_disk_set_buf_len(dev, BufLen, (int32_t *) &dev->packet_len);
 
-                    scsi_disk_data_command_finish(dev, dev->packet_len, 512, dev->packet_len, 1);
+                    scsi_disk_data_command_finish(dev, dev->packet_len, scsi_disk_block_size(dev),
+                                                  dev->packet_len, 1);
 
                     ui_sb_update_icon_write(SB_HDD | dev->drv->bus_type, dev->packet_status != PHASE_COMPLETE);
                 } else {
@@ -1293,7 +1305,7 @@ scsi_disk_command(scsi_common_t *sc, const uint8_t *cdb)
             break;
 
         case GPCMD_WRITE_SAME_10:
-            alloc_length = 512;
+            alloc_length = scsi_disk_block_size(dev);
 
             if ((cdb[1] & 6) == 6)
                 scsi_disk_invalid_field(dev, cdb[1]);
@@ -1317,7 +1329,8 @@ scsi_disk_command(scsi_common_t *sc, const uint8_t *cdb)
 
                         scsi_disk_set_phase(dev, SCSI_PHASE_DATA_OUT);
 
-                        scsi_disk_data_command_finish(dev, 512, 512, alloc_length, 1);
+                        scsi_disk_data_command_finish(dev, alloc_length, alloc_length,
+                                                      alloc_length, 1);
 
                         ui_sb_update_icon_write(SB_HDD | dev->drv->bus_type,
                                           dev->packet_status != PHASE_COMPLETE);
@@ -1584,7 +1597,11 @@ atapi_out:
             dev->temp_buffer[1] = (max_len >> 16) & 0xff;
             dev->temp_buffer[2] = (max_len >> 8) & 0xff;
             dev->temp_buffer[3] = max_len & 0xff;
-            dev->temp_buffer[6] = 2;
+            const uint32_t block_len = scsi_disk_block_size(dev);
+            dev->temp_buffer[4] = (block_len >> 24) & 0xff;
+            dev->temp_buffer[5] = (block_len >> 16) & 0xff;
+            dev->temp_buffer[6] = (block_len >> 8) & 0xff;
+            dev->temp_buffer[7] = block_len & 0xff;
             len                 = 8;
 
             scsi_disk_set_buf_len(dev, BufLen, &len);

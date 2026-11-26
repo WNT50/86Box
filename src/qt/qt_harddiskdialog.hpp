@@ -42,6 +42,7 @@ private slots:
     void on_comboBoxBus_currentIndexChanged(int index);
     void on_comboBoxChannel_currentIndexChanged(int index);
     void on_comboBoxFormat_currentIndexChanged(int index);
+    void on_comboBoxSectorSize_currentIndexChanged(int index);
     void onCreateNewFile();
     void onExistingFileSelected(const QString &fileName, bool precheck);
 
@@ -78,6 +79,7 @@ private:
     bool checkAndAdjustSectors();
     uint32_t sectorSize() const;
     bool sasiIsPc98() const;
+    void updateSectorSizeOptions();
     void recalcSize();
     void recalcSelection();
     void refreshSpeeds();

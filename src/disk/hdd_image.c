@@ -1645,15 +1645,18 @@ hdd_image_load(int id)
             goto fail_image_path;
         }
 
-        if (hdd[id].bus_type != HDD_BUS_SASI && info.sector_size != 512u) {
+        const int supports_256 = (hdd[id].bus_type == HDD_BUS_SASI) ||
+                                 (hdd[id].bus_type == HDD_BUS_SCSI);
+
+        if (!supports_256 && info.sector_size != 512u) {
             hdd_image_log("PC-98 image: Sector size is not 512\n");
             fclose(hdd_images[id].file);
             hdd_images[id].file = NULL;
             goto fail_image_path;
         }
 
-        if (hdd[id].bus_type == HDD_BUS_SASI && info.sector_size != 256u && info.sector_size != 512u) {
-            hdd_image_log("SASI PC-98 image: Unsupported sector size %u\n", info.sector_size);
+        if (supports_256 && info.sector_size != 256u && info.sector_size != 512u) {
+            hdd_image_log("PC-98 image: Unsupported sector size %u\n", info.sector_size);
             fclose(hdd_images[id].file);
             hdd_images[id].file = NULL;
             goto fail_image_path;

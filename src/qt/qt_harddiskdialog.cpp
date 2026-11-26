@@ -69,6 +69,22 @@ HarddiskDialog::HarddiskDialog(bool existing, QWidget *parent)
     , existingImageDialog(existing)
 {
     ui->setupUi(this);
+
+    /* The geometry row is a single horizontal layout, so its first label no
+       longer shares the grid's label column. Give every label in that column
+       the same minimum width to keep the input fields vertically aligned. */
+    {
+        const QList<QLabel *> columnLabels = { ui->labelFileName, ui->labelCylinders,
+                                               ui->labelSize, ui->labelBus, ui->labelSpeed,
+                                               ui->labelFormat, ui->labelBlockSize };
+        int labelWidth = 0;
+
+        for (QLabel *label : columnLabels)
+            labelWidth = qMax(labelWidth, label->sizeHint().width());
+        for (QLabel *label : columnLabels)
+            label->setMinimumWidth(labelWidth);
+    }
+
     Harddrives::widenPopup(ui->comboBoxChannel);
 
     scSpeed = new SettingsCompleter(ui->comboBoxSpeed, nullptr);
@@ -88,7 +104,7 @@ HarddiskDialog::HarddiskDialog(bool existing, QWidget *parent)
         ui->gridLayout->removeWidget(ui->comboBoxBlockSize);
         layout->addWidget(ui->comboBoxBlockSize, 1);
         layout->addWidget(comboBoxAllocation, 1);
-        ui->gridLayout->addWidget(row, 6, 1, 1, 5);
+        ui->gridLayout->addWidget(row, 6, 1, 1, 8);
     }
     auto *model = ui->comboBoxFormat->model();
     model->insertRows(0, 8);
@@ -114,6 +130,10 @@ HarddiskDialog::HarddiskDialog(bool existing, QWidget *parent)
     ui->comboBoxBlockSize->hide();
     ui->labelBlockSize->hide();
     comboBoxAllocation->hide();
+
+    ui->comboBoxSectorSize->addItem(tr("256 B"), 256u);
+    ui->comboBoxSectorSize->addItem(tr("512 B"), 512u);
+    ui->comboBoxSectorSize->setCurrentIndex(ui->comboBoxSectorSize->findData(512u));
 
     Harddrives::populateBuses(ui->comboBoxBus->model());
     const int ideIndex = ui->comboBoxBus->findData(HDD_BUS_IDE);
@@ -154,6 +174,8 @@ HarddiskDialog::HarddiskDialog(bool existing, QWidget *parent)
 
         ui->comboBoxFormat->hide();
         ui->labelFormat->hide();
+        ui->comboBoxSectorSize->hide();
+        ui->labelSectorSize->hide();
 
         connect(ui->fileField, &FileField::fileSelected, this, &HarddiskDialog::onExistingFileSelected);
     } else {
@@ -230,6 +252,7 @@ HarddiskDialog::on_comboBoxFormat_currentIndexChanged(int index)
 {
     restoreDefaultFormatAfterSasi = false;
     const int format = ui->comboBoxFormat->itemData(index, Qt::UserRole).toInt();
+    updateSectorSizeOptions();
     bool      enabled;
     if (isDifferencingFormat(format)) { /* The parent decides the geometry; disable the fields. */
         enabled = false;
@@ -569,7 +592,7 @@ HarddiskDialog::onExistingFileSelected(const QString &fileName, bool precheck)
         return;
     }
 
-    if (sector_size == 256 && HDD_IMAGE_IS_PC98_NATIVE(info.type)) {
+    if (sector_size == 256 && HDD_IMAGE_IS_PC98_NATIVE(info.type) && (bus() != HDD_BUS_SCSI)) {
         const int sasiIndex = ui->comboBoxBus->findData(HDD_BUS_SASI);
         if (sasiIndex >= 0)
             ui->comboBoxBus->setCurrentIndex(sasiIndex);
@@ -603,7 +626,8 @@ HarddiskDialog::sectorSize() const
     if (existingImageDialog)
         return existingSectorSize_;
 
-    return (bus() == HDD_BUS_SASI && sasiIsPc98() && imageFormat() == IMG_FMT_HDI) ? 256u : 512u;
+    const uint32_t size = ui->comboBoxSectorSize->currentData().toUInt();
+    return (size == 256u) ? 256u : 512u;
 }
 
 /* Whether SASI disks are for the PC-9801-27, with its 256-byte sectors, and not
@@ -617,6 +641,38 @@ HarddiskDialog::sasiIsPc98() const
 }
 
 void
+HarddiskDialog::updateSectorSizeOptions()
+{
+    if (existingImageDialog)
+        return;
+
+    const bool hdi        = (imageFormat() == IMG_FMT_HDI);
+    const bool sasi256    = hdi && (bus() == HDD_BUS_SASI) && sasiIsPc98();
+    const bool scsi_hdi   = hdi && (bus() == HDD_BUS_SCSI);
+    const bool can_change = scsi_hdi;
+    const int  index512   = ui->comboBoxSectorSize->findData(512u);
+    const int  index256   = ui->comboBoxSectorSize->findData(256u);
+    const QSignalBlocker blocker(ui->comboBoxSectorSize);
+
+    if (sasi256)
+        ui->comboBoxSectorSize->setCurrentIndex(index256);
+    else if (!scsi_hdi)
+        ui->comboBoxSectorSize->setCurrentIndex(index512);
+    else if (ui->comboBoxSectorSize->currentIndex() < 0)
+        ui->comboBoxSectorSize->setCurrentIndex(index512);
+
+    ui->comboBoxSectorSize->setEnabled(can_change);
+}
+
+void
+HarddiskDialog::on_comboBoxSectorSize_currentIndexChanged(int index)
+{
+    Q_UNUSED(index);
+    if (!existingImageDialog)
+        recalcSize();
+}
+
+void
 HarddiskDialog::recalcSize()
 {
     if (disallowSizeModifications || (!existingImageDialog && isDifferencingFormat(imageFormat())))
@@ -625,7 +681,9 @@ HarddiskDialog::recalcSize()
     const uint64_t size = static_cast<uint64_t>(cylinders_) * heads_ * sectors_ * sector_size;
     /* SASI drive geometries are just below their nominal size in MiB;
      * truncating 5 MB to "4 MB" makes the selected class misleading. */
-    const uint64_t shownMiB = (!existingImageDialog && sector_size == 256u)
+    const bool sasi256 = !existingImageDialog && (bus() == HDD_BUS_SASI) && sasiIsPc98() &&
+                         (imageFormat() == IMG_FMT_HDI) && (sector_size == 256u);
+    const uint64_t shownMiB = sasi256
         ? (size + 0xfffffu) >> 20
         : size >> 20;
     ui->lineEditSize->setText(QString::number(shownMiB));
@@ -759,6 +817,7 @@ HarddiskDialog::on_comboBoxBus_currentIndexChanged(int index)
     checkAndAdjustSectors();
 
     if (!existingImageDialog) {
+        updateSectorSizeOptions();
         if (bus() != HDD_BUS_SASI && restoreDefaultFormatAfterSasi)
             setImageFormat(DEFAULT_DISK_FORMAT);
         else
@@ -872,8 +931,10 @@ HarddiskDialog::on_lineEditSize_textEdited(const QString &text)
         }
         sectors_ = 33u;
     } else {
-        /* This is needed to ensure VHD standard compliance. */
-        hdd_image_calc_chs(&cylinders_, &heads_, &sectors_, size);
+        /* hdd_image_calc_chs() works in 512-byte sectors. */
+        const uint64_t target_size = (sectorSize() == 256u) ? ((uint64_t) size * 2u) : (uint64_t) size;
+        const uint32_t chs_size    = (target_size > 0xffffffffULL) ? 0xffffffffu : (uint32_t) target_size;
+        hdd_image_calc_chs(&cylinders_, &heads_, &sectors_, chs_size);
     }
     ui->lineEditCylinders->setText(QString::number(cylinders_));
     ui->lineEditHeads->setText(QString::number(heads_));
