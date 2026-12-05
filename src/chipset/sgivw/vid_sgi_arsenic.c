@@ -165,11 +165,11 @@ arsenic_mmio_read32(uint32_t addr, void* priv)
         }
 
         case VW_ARS_REG_COLOR_MAP_FIFO_STATUS:
-            /* Free room in the colour map FIFO.  A handler writes an entry
-               only once this reads non-zero (Linux sgivwfb's cmap write is
-               a `while (cmap_fifo == 0)' on it), so a constant zero is a
-               FIFO that never drains. */
-            ret = 0x00000010;
+            /* Free room in the colour map FIFO.  Linux sgivwfb waits for
+               this to be non-zero; the Windows NT HAL counts the room down
+               and wants 0 or at least 0x30, so 0x10 leaves it spinning
+               forever.  The FIFO is 48 entries deep: report it as empty. */
+            ret = 0x00000030;
             break;
 
         default:
