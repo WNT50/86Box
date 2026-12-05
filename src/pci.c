@@ -869,6 +869,19 @@ static void
 pci_trc_reset(uint8_t val)
 {
     if (val & 2) {
+        /* The Visual Workstations need the whole machine rebuilt the way a
+           cold start does.  Resetting the devices alone leaves the chipset in
+           a state the firmware cannot take over, and the operating system that
+           follows then hangs before it has a timer source: the guest's own
+           reset is seen at CF9h with the SYS_RST bit set, which reaches this
+           path.  pc_reset_hard() only marks the reset for the main loop, so
+           asking for it from an I/O write is safe. */
+        if (!strcmp(machine_get_internal_name(), "sgi320") ||
+            !strcmp(machine_get_internal_name(), "sgi540")) {
+            pc_reset_hard();
+            return;
+        }
+
         dma_reset();
         dma_set_at(1);
 
