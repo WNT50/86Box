@@ -368,10 +368,10 @@ arsenic_blit_frame(ars_t *dev)
        shears every line by the padding. */
     {
         uint32_t hblank = dev->regs[VW_ARS_REG_RETRACE_HBLANK];
-        /* The field holds the last visible dot less four: the firmware's
-           1024-wide mode leaves 1019 and SGLFB's 640-wide mode leaves 635,
-           so both need five dots added back. */
-        int      hdisp  = (int) ((hblank >> 12) & 0x0fff) + 5;
+        /* The field counts whole eight-dot groups: the firmware's 1024-wide
+           mode leaves 1019 and SGLFB's 640-wide mode leaves 635, both with
+           the low three bits set, so round up to the next group. */
+        int      hdisp  = ((int) ((hblank >> 12) & 0x0fff) + 7) & ~7;
         int      hbytes = hdisp * dev->fb_bpp;
 
         /* Only a believable active width may override the tile count: the
