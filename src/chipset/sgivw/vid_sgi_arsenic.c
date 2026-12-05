@@ -770,6 +770,14 @@ arsenic_init(const device_t *info)
     return dev;
 }
 
+void arsenic_reset_hard(ars_t *dev);
+
+static void
+arsenic_reset(void *priv)
+{
+    arsenic_reset_hard((ars_t *) priv);
+}
+
 const device_t arsenic_device = {
     .name          = "Arsenic Display ASIC",
     .internal_name = "arsenic",
@@ -777,7 +785,7 @@ const device_t arsenic_device = {
     .local         = 0,
     .init          = arsenic_init,
     .close         = arsenic_close,
-    .reset         = NULL,
+    .reset         = arsenic_reset,
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
