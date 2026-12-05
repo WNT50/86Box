@@ -207,17 +207,48 @@ arsenic_pixel(ars_t *dev, uint32_t base, uint32_t pos)
     switch (dev->fb_bpp) {
         case 2:
             v = mem_readw_phys(base + pos);
-            {
-                uint32_t r = (v >> 10) & 0x1f;
-                uint32_t g = (v >> 5) & 0x1f;
-                uint32_t b = v & 0x1f;
 
-                return 0xff000000 | (((r << 3) | (r >> 2)) << 16) |
-                       (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
+            switch (dev->fb_cmode) {
+                case 3:
+                    /* RGB4: four bits per channel, as the WID name says and
+                       as both SGI miniports that use 16 bpp expect. */
+                    {
+                        uint32_t r = (v >> 12) & 0x0f;
+                        uint32_t g = (v >> 8) & 0x0f;
+                        uint32_t b = (v >> 4) & 0x0f;
+
+                        return 0xff000000 | ((r * 17) << 16) | ((g * 17) << 8) | (b * 17);
+                    }
+
+                case 6:
+                    /* RGBA5: five bits each, alpha in the lowest bit. */
+                    {
+                        uint32_t r = (v >> 11) & 0x1f;
+                        uint32_t g = (v >> 6) & 0x1f;
+                        uint32_t b = (v >> 1) & 0x1f;
+
+                        return 0xff000000 | (((r << 3) | (r >> 2)) << 16) |
+                               (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
+                    }
+
+                default:
+                    /* ARGB5 and anything else the table does not name. */
+                    {
+                        uint32_t r = (v >> 10) & 0x1f;
+                        uint32_t g = (v >> 5) & 0x1f;
+                        uint32_t b = v & 0x1f;
+
+                        return 0xff000000 | (((r << 3) | (r >> 2)) << 16) |
+                               (((g << 3) | (g >> 2)) << 8) | ((b << 3) | (b >> 2));
+                    }
             }
 
         case 4:
             v = mem_readl_phys(base + pos);
+
+            if (dev->fb_cmode == 5)
+                /* RGB8: red sits in the lowest byte. */
+                return 0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
 
             return 0xff000000 | (v & 0x00ffffff);
 
@@ -641,6 +672,7 @@ arsenic_mmio_write32(uint32_t addr, uint32_t val, void* priv)
     }
 
     val &= write_bits_mask;
+
     dev->regs[addr] = val | (dev->regs[addr] & ~write_bits_mask);
 
     switch (addr) {
