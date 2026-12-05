@@ -70,6 +70,14 @@ cobalt_init(UNUSED(const device_t *info))
     return dev;
 }
 
+static void
+cobalt_reset(void *priv)
+{
+    (void) priv;
+
+    memset(cobalt_io_latch, 0x00, sizeof(cobalt_io_latch));
+}
+
 const device_t cobalt_device = {
     .name          = "Cobalt I/O ASIC",
     .internal_name = "co",
@@ -77,7 +85,7 @@ const device_t cobalt_device = {
     .local         = 0,
     .init          = cobalt_init,
     .close         = cobalt_close,
-    .reset         = NULL,
+    .reset         = cobalt_reset,
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
