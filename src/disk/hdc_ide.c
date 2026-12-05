@@ -198,6 +198,14 @@ typedef struct ide_board_t {
 
     pc_timer_t timer;
 
+    /* A command that the model finishes in no time at all still keeps the
+       drive busy for a while on real hardware; the interrupt is raised when
+       that time is up, not from inside the host's own command write. */
+    pc_timer_t irq_timer;
+    ide_t     *irq_pending;
+    /* Status to restore when the deferred completion is signalled. */
+    uint8_t    irq_status;
+
     ide_t     *ide[2];
     ide_bm_t  *bm;
 
@@ -550,6 +558,7 @@ ide_wait_for_async_reads(void)
 
 static void ide_atapi_callback(ide_t *ide);
 static void ide_callback(void *priv);
+static void ide_irq_timer(void *priv);
 static void ide_board_callback(void *priv);
 static void ide_drive_setup(ide_t *dev);
 
@@ -764,8 +773,15 @@ ide_irq_update(ide_board_t *dev, UNUSED(int log))
         picint_common(1 << dev->irq, PIC_IRQ_EDGE, set, NULL);
 }
 
-void
-ide_irq(ide_t *ide, int set, int log)
+/* A command or data phase that the model finishes in no time at all must
+   still keep the device busy for a while: real hardware sets BSY, prepares
+   the block, and only then clears BSY, sets DRQ and asserts INTRQ (ATA-6
+   9.5, Figure 26). Without the window, the host's status poll clears the
+   request before the CPU can take it. */
+#define IDE_COMPLETION_DELAY_US 10
+
+static void
+ide_irq_do(ide_t *ide, int set, int log)
 {
     ide_board_t *board = ide_drive_board(ide);
 
@@ -783,6 +799,53 @@ ide_irq(ide_t *ide, int set, int log)
 
     if (ide->selected)
         ide_irq_update(board, log);
+}
+
+static void
+ide_irq_timer(void *priv)
+{
+    ide_board_t *board = (ide_board_t *) priv;
+    ide_t       *ide   = board->irq_pending;
+
+    board->irq_pending = NULL;
+
+    if (ide != NULL) {
+        /* The device has finished preparing the block: publish the status
+           that was held back (DRQ, error bits) and interrupt. */
+        ide->tf->atastat = board->irq_status;
+        ide_irq_do(ide, 1, 1);
+    }
+}
+
+void
+ide_irq(ide_t *ide, int set, int log)
+{
+    ide_board_t *board = ide_drive_board(ide);
+
+    if (board == NULL)
+        return;
+
+    if (set) {
+        if ((board->irq_pending == NULL) && !(ide->tf->atastat & BSY_STAT)) {
+            /* Hold the completion: busy, no data available yet, no interrupt. */
+            board->irq_status  = ide->tf->atastat;
+            ide->tf->atastat   = (board->irq_status & ~DRQ_STAT) | BSY_STAT;
+            board->irq_pending = ide;
+            timer_set_delay_u64(&board->irq_timer, IDE_COMPLETION_DELAY_US * TIMER_USEC);
+            return;
+        }
+
+        ide_irq_do(ide, set, log);
+        return;
+    }
+
+    /* A status read inside the command time clears the request before it has
+       been signalled; that is the host acknowledging a command that has not
+       finished yet, so drop the pending assertion with it. */
+    if (board->irq_pending != NULL)
+        return;
+
+    ide_irq_do(ide, set, log);
 }
 
 /**
@@ -2681,6 +2744,14 @@ static void
 ide_reset_registers(ide_t *ide)
 {
     uint16_t ide_signatures[4] = { 0x7f7f, 0x0000, 0xeb14, 0x7f7f };
+    ide_board_t *board = ide_drive_board(ide);
+
+    /* A reset drops a command that was still running. */
+    if (board != NULL) {
+        timer_stop(&board->irq_timer);
+        board->irq_pending = NULL;
+        board->irq_status  = 0;
+    }
 
     ide->tf->atastat  = DRDY_STAT | DSC_STAT;
     ide->tf->error    = 1;
@@ -2966,6 +3037,9 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                 ide->tf->pos      = 0;
             }
 
+            /* A write while the device is busy is dropped: ATA-6 7.4.3 leaves
+               the result indeterminate, and dropping the command leaves the
+               completion that is still being deferred untouched. */
             if ((ide->tf->atastat & (BSY_STAT | DRQ_STAT)) &&
                 ((val != WIN_SRST) || (ide->type != IDE_ATAPI)) &&
                 ((val != WIN_VERIFY) || (prev != WIN_IDENTIFY)))
@@ -4684,6 +4758,7 @@ ide_board_init(int board, int irq, int base_main, int side_main, int type, int b
         ide_set_handlers(board);
 
     timer_add(&ide_boards[board]->timer, ide_board_callback, ide_boards[board], 0);
+    timer_add(&ide_boards[board]->irq_timer, ide_irq_timer, ide_boards[board], 0);
 
     ide_board_setup(board);
 
