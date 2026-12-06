@@ -196,6 +196,70 @@ arsenic_mmio_read32(uint32_t addr, void* priv)
 #define ARS_CURSOR_W 32
 #define ARS_CURSOR_H 32
 
+/* The 1600SW answers a one-byte status query at I2C address 0x38 (0x71 in
+   the driver's 8-bit notation); mli2cFlatPanelStatus() in SGCOMP.SYS reads it
+   before it will look at the panel EDID.  Report "present and ready". */
+#define ARS_PANEL_STATUS_ADDR 0x38
+#define ARS_PANEL_STATUS_READY 0x01
+
+/* EDID segment pointer (0x51) and DDC/CI (0x53), both of which
+   pCoDDC_GetEDID() in SGCOMP.SYS reads before it accepts a panel EDID. */
+#define ARS_EDID_SEGMENT_ADDR 0x51
+#define ARS_DDC_CI_ADDR       0x53
+
+static uint8_t
+arsenic_i2c_stub_start(void *bus, uint8_t addr, uint8_t read, void *priv)
+{
+    return 1;
+}
+
+static uint8_t
+arsenic_i2c_stub_read(void *bus, uint8_t addr, void *priv)
+{
+    return 0;
+}
+
+static uint8_t
+arsenic_i2c_stub_write(void *bus, uint8_t addr, uint8_t data, void *priv)
+{
+    return 1;
+}
+
+static uint8_t
+arsenic_panel_status_start(void *bus, uint8_t addr, uint8_t read, void *priv)
+{
+    return 1;
+}
+
+static uint8_t
+arsenic_panel_status_read(void *bus, uint8_t addr, void *priv)
+{
+    return ARS_PANEL_STATUS_READY;
+}
+
+static uint8_t
+arsenic_panel_status_write(void *bus, uint8_t addr, uint8_t data, void *priv)
+{
+    return 1;
+}
+
+/* EDID for the SGI 1600SW flat panel that the Visual Workstation's
+   36-pin OpenLDI connector drives: 1600x1024 at 60 Hz, 25:16, digital.
+   The panel hangs off the Arsenic LCD I2C bus rather than the CRT one. */
+static const uint8_t arsenic_lcd_edid[128] = {
+    0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x4C, 0xE9, 0x20, 0x03,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x09, 0x01, 0x03, 0xA0, 0x00, 0x00, 0x78,
+    0x0A, 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54, 0x00,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x30, 0x2A, 0x40, 0x58, 0x60, 0x00,
+    0x2A, 0x40, 0x18, 0x20, 0x31, 0x00, 0x6F, 0xEB, 0x10, 0x00, 0x00, 0x1E,
+    0x00, 0x00, 0x00, 0xFC, 0x00, 0x53, 0x47, 0x49, 0x20, 0x31, 0x36, 0x30,
+    0x30, 0x53, 0x57, 0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0xFD, 0x00, 0x32,
+    0x4B, 0x1E, 0x5A, 0x78, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x83,
+};
+
 /* One frame buffer pixel in 86Box's XXRRGGBB format.  The colour mode in the
    WID table (bits 4..2 of mode_regs[0]) says how a pixel is laid out: the
    Linux driver uses I8 for 8 bpp, RGBA5 for 16 bpp and RGB8 for 32 bpp. */
@@ -712,6 +776,16 @@ arsenic_close(void *priv)
 {
     ars_t *dev = priv;
 
+    i2c_removehandler(i2c_gpio_get_bus(dev->lcd_i2c), ARS_PANEL_STATUS_ADDR, 1,
+                      arsenic_panel_status_start, arsenic_panel_status_read,
+                      arsenic_panel_status_write, NULL, dev);
+    i2c_removehandler(i2c_gpio_get_bus(dev->lcd_i2c), ARS_EDID_SEGMENT_ADDR, 1,
+                        arsenic_i2c_stub_start, arsenic_i2c_stub_read,
+                        arsenic_i2c_stub_write, NULL, dev);
+    i2c_removehandler(i2c_gpio_get_bus(dev->lcd_i2c), ARS_DDC_CI_ADDR, 1,
+                        arsenic_i2c_stub_start, arsenic_i2c_stub_read,
+                        arsenic_i2c_stub_write, NULL, dev);
+    ddc_close(dev->lcd_ddc);
     ddc_close(dev->ddc);
     i2c_gpio_close(dev->crt_i2c);
     i2c_gpio_close(dev->lcd_i2c);
@@ -725,8 +799,20 @@ arsenic_init(const device_t *info)
 {
     ars_t *dev = calloc(1, sizeof(ars_t));
 
-    /* SGI 1600SW monitor (display option connector). Not emulated yet */
+    /* SGI 1600SW flat panel (display option connector): its DDC bus is
+       separate from the CRT one and only answers with the panel EDID. */
     dev->lcd_i2c = i2c_gpio_init("i2c_lcd_arsenic");
+    dev->lcd_ddc = ddc_init_ex(i2c_gpio_get_bus(dev->lcd_i2c),
+                               arsenic_lcd_edid, sizeof(arsenic_lcd_edid));
+    i2c_sethandler(i2c_gpio_get_bus(dev->lcd_i2c), ARS_PANEL_STATUS_ADDR, 1,
+                    arsenic_panel_status_start, arsenic_panel_status_read,
+                    arsenic_panel_status_write, NULL, dev);
+    i2c_sethandler(i2c_gpio_get_bus(dev->lcd_i2c), ARS_EDID_SEGMENT_ADDR, 1,
+                    arsenic_i2c_stub_start, arsenic_i2c_stub_read,
+                    arsenic_i2c_stub_write, NULL, dev);
+    i2c_sethandler(i2c_gpio_get_bus(dev->lcd_i2c), ARS_DDC_CI_ADDR, 1,
+                    arsenic_i2c_stub_start, arsenic_i2c_stub_read,
+                    arsenic_i2c_stub_write, NULL, dev);
 
     /* VGA interface (monitor connector) */
     dev->crt_i2c = i2c_gpio_init("ddc_crt_arsenic");
