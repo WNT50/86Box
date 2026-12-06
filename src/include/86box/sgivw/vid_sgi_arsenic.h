@@ -133,6 +133,7 @@ typedef struct ars_t
     mem_mapping_t mmio_mapping;
     mem_mapping_t mmio_alt_mapping;
     void *crt_i2c;
+    void *lcd_ddc;
     void *lcd_i2c;
     void *ddc;
 } ars_t;
