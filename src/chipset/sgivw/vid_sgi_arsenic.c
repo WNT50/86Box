@@ -403,6 +403,7 @@ arsenic_blit_frame(ars_t *dev)
     int       depth;
     int       width  = ARS_FB_WIDTH;
     int       height;
+    int       size_h = 0;
 
     /* Nothing is on screen until the firmware has enabled the linear
        frame buffer and told us where it is. */
@@ -451,6 +452,31 @@ arsenic_blit_frame(ars_t *dev)
             dev->fb_stride = hbytes;
         }
     }
+    /* 0x10010 carries the active display size as width << 12 | height.  It is
+       the only register the driver programs with the real mode width, so
+       prefer it over the timing registers when it agrees with the tile
+       rounding (those may still hold the previous mode). */
+    {
+        uint32_t size  = dev->regs[VW_ARS_REG_RETRACE_VBLANK];
+        int      sw    = (int) ((size >> 12) & 0x0fff);
+        int      sh    = (int) (size & 0x0fff);
+        int      sbytes;
+
+        int      fbh   = (int) ((dev->regs[VW_ARS_REG_FB_HEIGHT] >> 16) & 0xffff);
+
+        /* The firmware leaves 0x80300320 here for its 1024x768 mode, which
+           decodes as 768x800, so the field only counts when the height also
+           matches FB_HEIGHT; otherwise the timing register is stale. */
+        if ((sw >= 320) && (sw <= 2048) && (sh >= 200) && (sh <= 1200) &&
+            ((fbh == 0) || (fbh == sh))) {
+            sbytes = sw * dev->fb_bpp;
+            if ((sbytes > 0) && (sbytes <= dev->fb_stride) &&
+                ((dev->fb_stride - sbytes) < 512)) {
+                dev->fb_stride = sbytes;
+                size_h         = sh;
+            }
+        }
+    }
     if (dev->fb_stride <= 0)
         dev->fb_stride = ARS_FB_WIDTH * dev->fb_bpp;
 
@@ -462,6 +488,8 @@ arsenic_blit_frame(ars_t *dev)
     height = (int) ((dev->regs[VW_ARS_REG_FB_HEIGHT] >> 16) & 0xffff);
     if (height <= 0)
         height = ARS_FB_HEIGHT;
+    if (size_h > 0)
+        height = size_h;
 
     /* Never write outside the frame buffer the renderer gave us. */
     if (width > buffer32->w)
