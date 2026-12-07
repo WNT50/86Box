@@ -266,6 +266,10 @@ extern const device_t de220p_device;
 extern const device_t rtl8029as_device;
 extern const device_t lgy98_device;
 
+/* NEC PC-9801-83/84 (SONIC) */
+extern const device_t pc9801_83_device;
+extern const device_t pc9801_84_device;
+
 /* AMD LANCE */
 extern const device_t ne2100_novell_device;
 extern const device_t lance_vaxmate_device;
