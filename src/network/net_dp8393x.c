@@ -211,6 +211,17 @@ dp8393x_do_read_rra(dp8393x_t *s)
     int width = (s->regs[SONIC_DCR] & SONIC_DCR_DW) ? 2 : 1;
     int size  = (int) sizeof(uint16_t) * 4 * width;
 
+    /* RSC high byte is the RBA sequence number: bumped and the packet
+       sequence cleared when the engine moves to the next RBA; the first
+       RBA reports 0 (manual 2.7.9.9). snc(4) indexes its receive buffers
+       with this field. */
+    if (s->rra_first)
+        s->rra_first = false;
+    else {
+        s->rba_seq++;
+        s->regs[SONIC_RSC] = (uint16_t) (s->rba_seq << 8);
+    }
+
     s->regs[SONIC_CRBA0] = dp8393x_get(s, dp8393x_rrp(s), 0);
     s->regs[SONIC_CRBA1] = dp8393x_get(s, dp8393x_rrp(s), 1);
     s->regs[SONIC_RBWC0] = dp8393x_get(s, dp8393x_rrp(s), 2);
@@ -716,6 +727,13 @@ dp8393x_reg_write(dp8393x_t *s, int reg, uint16_t val)
             s->regs[reg] = val ^ 0xffff;
             break;
 
+        case SONIC_RSC:
+            /* A zero write clears the whole register (manual 2.7.9.9); keep
+               the internal sequence in step so the next RBA counts on. */
+            s->regs[reg] = val;
+            s->rba_seq   = (uint8_t) (val >> 8);
+            break;
+
         default:
             s->regs[reg] = val;
             break;
@@ -739,6 +757,8 @@ dp8393x_reset(dp8393x_t *s)
     s->regs[SONIC_RCR]  = SONIC_RCR_CRS;
     s->last_rba_is_full = false;
     s->loopback_packet  = false;
+    s->rba_seq          = 0;
+    s->rra_first        = true;
 
     dp8393x_update_irq(s);
 }

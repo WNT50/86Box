@@ -173,6 +173,8 @@ typedef struct dp8393x_t {
     uint8_t    tx_buffer[2048];
     bool       last_rba_is_full;
     bool       loopback_packet;
+    uint8_t    rba_seq;
+    bool       rra_first;
     int        irq_level;
     bool       big_endian;
     uint16_t   silicon_rev;
