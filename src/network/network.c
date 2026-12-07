@@ -104,6 +104,8 @@ static const NETWORK_CARD net_cards[] = {
     { &wd8003e_device             },
     { &wd8003eb_device            },
     { &wd8013ebt_device           },
+    /* C-BUS */
+    { &sv4680_device              },
     /* LPT */
     { &plip_device                },
     { &pe1_device                 },
