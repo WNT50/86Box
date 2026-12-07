@@ -266,6 +266,9 @@ extern const device_t de220p_device;
 extern const device_t rtl8029as_device;
 extern const device_t lgy98_device;
 
+/* NEC PC-9801-77/78 (C-Bus, B4680) */
+extern const device_t sv4680_device;
+
 /* AMD LANCE */
 extern const device_t ne2100_novell_device;
 extern const device_t lance_vaxmate_device;
