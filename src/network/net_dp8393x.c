@@ -10,10 +10,12 @@
  *          SONIC-T) Ethernet controller core.
  *
  * Authors: Herve Poussineau (QEMU)
- *          Adapted for 86Box
+ *          Cacodemon345
+ *          WNT50
  *
  *          Copyright 2008-2009 Herve Poussineau.
- *          Copyright 2026 86Box contributors.
+ *          Copyright 2026 Cacodemon345.
+ *          Copyright 2026 WNT50.
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -211,6 +213,17 @@ dp8393x_do_read_rra(dp8393x_t *s)
     int width = (s->regs[SONIC_DCR] & SONIC_DCR_DW) ? 2 : 1;
     int size  = (int) sizeof(uint16_t) * 4 * width;
 
+    /* RSC high byte is the RBA sequence number: bumped and the packet
+       sequence cleared when the engine moves to the next RBA; the first
+       RBA reports 0 (manual 2.7.9.9). snc(4) indexes its receive buffers
+       with this field. */
+    if (s->rra_first)
+        s->rra_first = false;
+    else {
+        s->rba_seq++;
+        s->regs[SONIC_RSC] = (uint16_t) (s->rba_seq << 8);
+    }
+
     s->regs[SONIC_CRBA0] = dp8393x_get(s, dp8393x_rrp(s), 0);
     s->regs[SONIC_CRBA1] = dp8393x_get(s, dp8393x_rrp(s), 1);
     s->regs[SONIC_RBWC0] = dp8393x_get(s, dp8393x_rrp(s), 2);
@@ -285,9 +298,9 @@ dp8393x_do_software_reset(dp8393x_t *s)
 {
     timer_stop(&s->watchdog);
 
-    s->regs[SONIC_CR] &= ~(SONIC_CR_LCAM | SONIC_CR_RRRA | SONIC_CR_TXP |
-                           SONIC_CR_HTX | SONIC_CR_ST | SONIC_CR_RXEN);
-    s->regs[SONIC_CR] |= SONIC_CR_RST | SONIC_CR_STP | SONIC_CR_RXDIS;
+    s->regs[SONIC_CR] &= ~(SONIC_CR_LCAM | SONIC_CR_RRRA | SONIC_CR_TXP | SONIC_CR_HTX);
+    s->regs[SONIC_CR] |= SONIC_CR_RST | SONIC_CR_RXDIS;
+    s->last_rba_is_full = false;
 }
 
 static void
@@ -316,6 +329,7 @@ static void
 dp8393x_do_receiver_disable(dp8393x_t *s)
 {
     s->regs[SONIC_CR] &= ~SONIC_CR_RXEN;
+    s->regs[SONIC_CR] |= SONIC_CR_RXDIS;
 }
 
 static int
@@ -358,6 +372,17 @@ dp8393x_receive_filter(const dp8393x_t *s, const uint8_t *buf)
     return -1;
 }
 
+static void
+dp8393x_tally_mpt(dp8393x_t *s)
+{
+    if (s->regs[SONIC_CR] & SONIC_CR_RST)
+        return;
+
+    s->regs[SONIC_MPT]++;
+    if (s->regs[SONIC_MPT] == 0)
+        s->regs[SONIC_ISR] |= SONIC_ISR_MP;
+}
+
 static int
 dp8393x_rx_internal(dp8393x_t *s, const uint8_t *buf, int pkt_size, bool loopback)
 {
@@ -368,20 +393,29 @@ dp8393x_rx_internal(dp8393x_t *s, const uint8_t *buf, int pkt_size, bool loopbac
     int      rx_len;
     int      padded_len;
     uint32_t checksum;
+    uint16_t link;
     int      size;
     int      len;
 
-    if ((s->regs[SONIC_CR] & SONIC_CR_RST) || !(s->regs[SONIC_CR] & SONIC_CR_RXEN))
+    if (s->regs[SONIC_CR] & SONIC_CR_RST)
         return 1;
 
     if ((pkt_size < 14) || (pkt_size > 1522))
         return 1;
 
+    if ((s->regs[SONIC_CR] & SONIC_CR_RXDIS) || !(s->regs[SONIC_CR] & SONIC_CR_RXEN)) {
+        if (dp8393x_receive_filter(s, buf) >= 0) {
+            dp8393x_tally_mpt(s);
+            dp8393x_update_irq(s);
+        }
+        return 1;
+    }
+
     len = pkt_size;
     memcpy(frame, buf, len);
     if (!loopback && (len < 60)) {
-        memset(frame + len, 0, 60 - len);
-        len = 60;
+        if (!(s->regs[SONIC_RCR] & SONIC_RCR_RNT))
+            return loopback ? 1 : 0;
     }
 
     packet_type = dp8393x_receive_filter(s, frame);
@@ -391,8 +425,11 @@ dp8393x_rx_internal(dp8393x_t *s, const uint8_t *buf, int pkt_size, bool loopbac
     if (s->last_rba_is_full) {
         if (s->regs[SONIC_RRP] != s->regs[SONIC_RWP])
             dp8393x_do_read_rra(s);
-        if (s->last_rba_is_full)
+        if (s->last_rba_is_full) {
+            dp8393x_tally_mpt(s);
+            dp8393x_update_irq(s);
             return loopback ? 1 : 0;
+        }
     }
 
     s->regs[SONIC_RCR] &= ~(SONIC_RCR_PRX | SONIC_RCR_LBK | SONIC_RCR_FAER |
@@ -406,18 +443,22 @@ dp8393x_rx_internal(dp8393x_t *s, const uint8_t *buf, int pkt_size, bool loopbac
 
     if ((uint32_t) padded_len > dp8393x_rbwc(s) * 2U) {
         s->regs[SONIC_ISR] |= SONIC_ISR_RBAE;
+        dp8393x_tally_mpt(s);
+        if (s->regs[SONIC_RRP] != s->regs[SONIC_RWP])
+            dp8393x_do_read_rra(s);
+        else
+            s->last_rba_is_full = true;
         dp8393x_update_irq(s);
-        s->regs[SONIC_RCR] |= SONIC_RCR_LPKT;
-        goto done;
+        return loopback ? 1 : 0;
     }
 
     /* Check for EOL on current RDA */
-    if (s->regs[SONIC_LLFA] & SONIC_DESC_EOL) {
-        s->regs[SONIC_LLFA] = dp8393x_get(s, dp8393x_crda(s), 5);
-        if (s->regs[SONIC_LLFA] & SONIC_DESC_EOL)
+    if (s->regs[SONIC_CRDA] & SONIC_DESC_EOL) {
+        link = dp8393x_get(s, dp8393x_crda(s), 5);
+        if (link & SONIC_DESC_EOL)
             return loopback ? 1 : 0;
         dp8393x_put(s, dp8393x_crda(s), 6, 0x0000);
-        s->regs[SONIC_CRDA] = s->regs[SONIC_LLFA];
+        s->regs[SONIC_CRDA] = link & SONIC_DESC_ADDR;
     }
 
     s->regs[SONIC_TRBA1] = s->regs[SONIC_CRBA1];
@@ -460,20 +501,21 @@ dp8393x_rx_internal(dp8393x_t *s, const uint8_t *buf, int pkt_size, bool loopbac
     dp8393x_put(s, dp8393x_crda(s), 3, s->regs[SONIC_TRBA1]);
     dp8393x_put(s, dp8393x_crda(s), 4, s->regs[SONIC_RSC]);
 
-    s->regs[SONIC_LLFA] = dp8393x_get(s, dp8393x_crda(s), 5);
+    link                = dp8393x_get(s, dp8393x_crda(s), 5);
+    s->regs[SONIC_LLFA] = (uint16_t) (dp8393x_crda(s) + ((s->regs[SONIC_DCR] & SONIC_DCR_DW) ? 20U : 10U));
     s->regs[SONIC_ISR] |= SONIC_ISR_PKTRX;
-    if (s->regs[SONIC_LLFA] & SONIC_DESC_EOL) {
+    if (link & SONIC_DESC_EOL) {
+        s->regs[SONIC_CRDA] |= SONIC_DESC_EOL;
         s->regs[SONIC_ISR] |= SONIC_ISR_RDE;
     } else {
         dp8393x_put(s, dp8393x_crda(s), 6, 0x0000);
-        s->regs[SONIC_CRDA] = s->regs[SONIC_LLFA];
+        s->regs[SONIC_CRDA] = link & SONIC_DESC_ADDR;
     }
 
     dp8393x_update_irq(s);
 
     s->regs[SONIC_RSC] = (s->regs[SONIC_RSC] & 0xff00) | ((s->regs[SONIC_RSC] + 1) & 0x00ff);
 
-done:
     if (s->regs[SONIC_RCR] & SONIC_RCR_LPKT) {
         if (s->regs[SONIC_RRP] == s->regs[SONIC_RWP])
             s->last_rba_is_full = true;
@@ -583,10 +625,10 @@ dp8393x_do_command(dp8393x_t *s, uint16_t command)
         s->regs[SONIC_CR] &= ~SONIC_CR_RST;
 
     s->regs[SONIC_CR] |= (command & SONIC_CR_MASK);
-    if (command & SONIC_CR_HTX)
-        s->regs[SONIC_CR] &= ~SONIC_CR_HTX;
     if (command & SONIC_CR_TXP)
         dp8393x_do_transmit_packets(s);
+    else if (command & SONIC_CR_HTX)
+        s->regs[SONIC_CR] &= ~SONIC_CR_HTX;
     if (command & SONIC_CR_RXDIS)
         dp8393x_do_receiver_disable(s);
     else if (command & SONIC_CR_RXEN)
@@ -682,14 +724,17 @@ dp8393x_reg_write(dp8393x_t *s, int reg, uint16_t val)
         case SONIC_ISR:
             val &= s->regs[reg];
             s->regs[reg] &= ~val;
-            if (val & SONIC_ISR_RBE)
+            if ((val & SONIC_ISR_RBE) && (s->regs[SONIC_RRP] != s->regs[SONIC_RWP]))
                 dp8393x_do_read_rra(s);
             dp8393x_update_irq(s);
             break;
 
         case SONIC_CRDA:
-            s->regs[reg]        = val;
-            s->regs[SONIC_LLFA] = 0;
+            s->regs[reg] = val & SONIC_DESC_ADDR;
+            break;
+
+        case SONIC_CEP:
+            s->regs[reg] = val & 0x000f;
             break;
 
         case SONIC_CDP:
@@ -716,6 +761,13 @@ dp8393x_reg_write(dp8393x_t *s, int reg, uint16_t val)
             s->regs[reg] = val ^ 0xffff;
             break;
 
+        case SONIC_RSC:
+            /* A zero write clears the whole register (manual 2.7.9.9); keep
+               the internal sequence in step so the next RBA counts on. */
+            s->regs[reg] = val;
+            s->rba_seq   = (uint8_t) (val >> 8);
+            break;
+
         default:
             s->regs[reg] = val;
             break;
@@ -728,17 +780,35 @@ dp8393x_reg_write(dp8393x_t *s, int reg, uint16_t val)
 void
 dp8393x_reset(dp8393x_t *s)
 {
+    uint16_t saved_dcr  = s->regs[SONIC_DCR];
+    uint16_t saved_crct = s->regs[SONIC_CRCT];
+    uint16_t saved_faet = s->regs[SONIC_FAET];
+    uint16_t saved_mpt  = s->regs[SONIC_MPT];
+    uint16_t saved_cep  = s->regs[SONIC_CEP];
+    uint16_t saved_cdp  = s->regs[SONIC_CDP];
+    uint16_t saved_cdc  = s->regs[SONIC_CDC];
+
     timer_stop(&s->watchdog);
 
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[SONIC_SR]   = s->silicon_rev;
     s->regs[SONIC_CR]   = SONIC_CR_RST | SONIC_CR_STP | SONIC_CR_RXDIS;
-    s->regs[SONIC_DCR]  = s->usr_pins & (SONIC_DCR_USR1 | SONIC_DCR_USR0);
+    s->regs[SONIC_DCR]  = (uint16_t) ((saved_dcr & ~0xa300U) | (s->usr_pins & (SONIC_DCR_USR1 | SONIC_DCR_USR0)));
     s->regs[SONIC_TCR]  = SONIC_TCR_NCRS | SONIC_TCR_PTX;
     s->regs[SONIC_EOBC] = 0x02f8;
     s->regs[SONIC_RCR]  = SONIC_RCR_CRS;
+
+    s->regs[SONIC_CRCT] = saved_crct;
+    s->regs[SONIC_FAET] = saved_faet;
+    s->regs[SONIC_MPT]  = saved_mpt;
+    s->regs[SONIC_CEP]  = saved_cep;
+    s->regs[SONIC_CDP]  = saved_cdp;
+    s->regs[SONIC_CDC]  = saved_cdc;
+
     s->last_rba_is_full = false;
     s->loopback_packet  = false;
+    s->rra_first        = true;
+    s->rba_seq          = 0;
 
     dp8393x_update_irq(s);
 }
