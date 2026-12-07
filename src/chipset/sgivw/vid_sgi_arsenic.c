@@ -326,6 +326,18 @@ arsenic_pixel(ars_t *dev, uint32_t base, uint32_t pos)
     }
 }
 
+/* One pixel of an 8 bpp tile: the colour map entry holds R<<24|G<<16|B<<8. */
+static uint32_t
+arsenic_index_pixel(ars_t *dev, uint8_t idx)
+{
+    uint32_t v = dev->regs[VW_ARS_REG_COLOR_MAP_START + idx];
+
+    /* The tile path wants the bytes swapped: read straight through, the
+       setup program's teal background comes out red, and swapping red and
+       blue gives the colour it draws. */
+    return 0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
+}
+
 static void
 arsenic_cursor_rect(ars_t *dev, uint32_t *line[], int width, int height, int restore)
 {
@@ -496,6 +508,52 @@ arsenic_blit_frame(ars_t *dev)
         width = buffer32->w;
     if (height > buffer32->h)
         height = buffer32->h;
+
+    /* FRM_CONTROL bit 1 selects linear scanout.  With it clear the frame
+       buffer starts with a table of 16-bit tile addresses: entry i holds the
+       top 16 bits of a 512-byte by 128-line tile, laid out as
+       (height + 127) / 128 blocks of FRM_SIZE_TILE tiles.  The Windows NT
+       setup program uses this form for its 1024x768 mode, so scanning
+       linearly from the table address would show the table and then whatever
+       guest data follows it. */
+    if (((fb & 0x00000002) == 0) && (dev->fb_bpp == 1) && (tiles > 0)) {
+        int blocks = (height + 127) / 128;
+        int b, t;
+
+        for (b = 0; b < blocks; b++) {
+            for (t = 0; t < tiles; t++) {
+                uint16_t entry;
+                uint32_t taddr;
+                int      r;
+
+                if (((t + 1) * 512) > width)
+                    break;
+
+                entry = mem_readw_phys(base + (uint32_t) (b * tiles + t) * 2);
+                taddr = (uint32_t) entry << 16;
+                if (taddr == 0)
+                    continue;
+
+                for (r = 0; r < 128; r++) {
+                    int            py = (b * 128) + r;
+                    const uint8_t *src;
+
+                    if (py >= height)
+                        break;
+
+                    src = mem_phys_ptr(taddr + (uint32_t) r * 512, 512);
+                    if (src == NULL)
+                        continue;
+
+                    for (int c = 0; c < 512; c++)
+                        buffer32->line[py][(t * 512) + c] = arsenic_index_pixel(dev, src[c]);
+                }
+            }
+        }
+
+        video_blit_memtoscreen(0, 0, width, height);
+        return;
+    }
 
     /* Only the parts of the frame buffer that actually changed are converted.
        The frame buffer is plain system memory, so it has no write handlers of
