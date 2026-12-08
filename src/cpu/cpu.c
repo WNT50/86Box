@@ -531,13 +531,13 @@ cpu_get_family(const char *internal_name)
     return NULL;
 }
 
-/* Alternate CPU profiles declared by a machine entry. The fields mirror the
- * generic checks below, but the limits are exact: an entry names the CPUs the
- * machine really supports. The override settings never apply to them. */
+/* CPU profiles declared by a machine entry. The fields mirror the generic
+ * checks below, but the limits are exact: an entry names the CPUs the machine
+ * really supports. The override settings never apply to them. */
 static uint8_t
-cpu_allow_matches(const cpu_allow_t *allow, const cpu_family_t *cpu_family, const CPU *cpu_entry)
+cpu_profile_matches(const machine_cpu_t *profile, const cpu_family_t *cpu_family, const CPU *cpu_entry)
 {
-    uint32_t packages = allow->package;
+    uint32_t packages = profile->package;
     uint32_t bus_speed;
     uint8_t  i;
 
@@ -549,43 +549,43 @@ cpu_allow_matches(const cpu_allow_t *allow, const cpu_family_t *cpu_family, cons
     if (!(cpu_family->package & packages))
         return 0;
 
-    if (allow->cpu_type && (allow->cpu_type != cpu_entry->cpu_type))
+    if (profile->cpu_type && (profile->cpu_type != cpu_entry->cpu_type))
         return 0;
 
-    if (allow->block) {
+    if (profile->block) {
         i = 0;
-        while (allow->block[i]) {
-            if (allow->block[i++] == cpu_entry->cpu_type)
+        while (profile->block[i]) {
+            if (profile->block[i++] == cpu_entry->cpu_type)
                 return 0;
         }
     }
 
     bus_speed = cpu_entry->rspeed / cpu_entry->multi;
 
-    if (allow->min_bus && (bus_speed < allow->min_bus))
+    if (profile->min_bus && (bus_speed < profile->min_bus))
         return 0;
-    if (allow->max_bus && (bus_speed > allow->max_bus))
-        return 0;
-
-    if (allow->min_voltage && (cpu_entry->voltage < allow->min_voltage))
-        return 0;
-    if (allow->max_voltage && (cpu_entry->voltage > allow->max_voltage))
+    if (profile->max_bus && (bus_speed > profile->max_bus))
         return 0;
 
-    if (allow->min_multi && (cpu_entry->multi < allow->min_multi))
+    if (profile->min_voltage && (cpu_entry->voltage < profile->min_voltage))
         return 0;
-    if (allow->max_multi && (cpu_entry->multi > allow->max_multi))
+    if (profile->max_voltage && (cpu_entry->voltage > profile->max_voltage))
+        return 0;
+
+    if (profile->min_multi && (cpu_entry->multi < profile->min_multi))
+        return 0;
+    if (profile->max_multi && (cpu_entry->multi > profile->max_multi))
         return 0;
 
     return 1;
 }
 
-/* An entry may name a machine condition; it inspects whatever machine state it
- * needs. Entries that only apply to some speeds carry their own condition. */
+/* An entry may be gated on machine state; it inspects whatever machine state it
+ * needs. Entries that only apply to some configurations carry their own gate. */
 static int
-cpu_allow_condition_met(const machine_t *machine_s, const cpu_allow_t *allow)
+cpu_profile_available(const machine_t *machine_s, const machine_cpu_t *profile)
 {
-    return (allow->cond == NULL) || allow->cond(machine_s);
+    return (profile->available == NULL) || profile->available(machine_s);
 }
 
 uint8_t
@@ -602,15 +602,18 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
        prospective machine's section: Settings may not have saved it yet. */
     const int allow_override = !(machine_s->bus_flags & MACHINE_PC98);
 
-    /* Machine-declared CPU profiles. When a machine lists them, the list is
-     * its complete CPU policy: no match means the CPU is not eligible. */
-    if (machine_s->cpu.allow) {
-        const cpu_allow_t *allow = machine_s->cpu.allow;
-        while (allow->package) {
-            if (cpu_allow_condition_met(machine_s, allow) &&
-                cpu_allow_matches(allow, cpu_family, cpu_s))
+    /* Machine-declared CPU profiles. When a machine lists extras, `cpu` and
+     * the extras are its complete CPU policy: no match means not eligible. */
+    if (machine_s->cpu_extra) {
+        const machine_cpu_t *profile = machine_s->cpu_extra;
+
+        if (cpu_profile_matches(&machine_s->cpu, cpu_family, cpu_s))
+            return 1;
+        while (profile->package) {
+            if (cpu_profile_available(machine_s, profile) &&
+                cpu_profile_matches(profile, cpu_family, cpu_s))
                 return 1;
-            allow++;
+            profile++;
         }
         return 0;
     }
@@ -755,8 +758,9 @@ cpu_family_is_eligible(const cpu_family_t *cpu_family, int machine)
 }
 
 /* True when the machine's own CPU package covers this family. Default CPU
- * selection uses it so an allow-only family (a V30 on a 286 board) does not
- * become the default just because the catalogue lists it first. */
+ * selection uses it so a family listed only in `cpu_extra` (a V30 on a 286
+ * board) does not become the default just because the catalogue lists it
+ * first. */
 uint8_t
 cpu_family_is_base(const cpu_family_t *cpu_family, int machine)
 {

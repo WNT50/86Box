@@ -445,9 +445,9 @@ SettingsMachine::updateCpuChoices(int machineId)
         }
         ++i;
     }
-    /* An allow-only family is eligible but is not what a fresh machine should
-     * start with, so fall back to the machine's own package when the previous
-     * CPU does not carry over. */
+    /* A family listed only in cpu_extra is eligible but is not what a fresh
+     * machine should start with, so fall back to the machine's own package
+     * when the previous CPU does not carry over. */
     if (!preferredFound && (baseCpuFamilyRow >= 0))
         selectedCpuFamilyRow = baseCpuFamilyRow;
     cpuRows.commit();

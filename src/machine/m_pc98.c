@@ -3428,9 +3428,9 @@ pc98_machine_init(const machine_t *model, pc98_model_t firmware_model)
     return 1;
 }
 
-/* CPU-list condition for the VX: the timer-check patch also opens the 40 MHz
- * 386s and the 486-class upgrades. Read the prospective machine's section,
- * which Settings may not have saved yet. */
+/* Availability gate for the VX's extra CPU profiles: the timer-check patch
+ * also opens the 40 MHz 386s and the 486-class upgrades. Read the prospective
+ * machine's section, which Settings may not have saved yet. */
 int
 machine_pc9801vx_cpu_upgrade(const machine_t *machine_s)
 {

@@ -330,39 +330,24 @@ typedef struct _machine_filter_ {
     const char  id;
 } machine_filter_t;
 
-/* The CPU catalogue entry a condition callback may inspect. */
 /* The machine entry; fully defined further below. */
 typedef struct _machine_ machine_t;
 
-/* Additional CPU configuration the machine accepts. The fields mirror
- * machine_cpu_t above, plus an optional exact cpu_type and a condition
- * callback on the machine. When a machine declares this list it is that
- * machine's complete CPU policy: a CPU matching no entry is not eligible.
- * A condition that only applies to some speeds is expressed by listing those
- * speeds in their own entries, each with the condition it needs. */
-typedef struct _cpu_allow_ {
+/* A CPU configuration the machine accepts. The limits are exact: an entry
+ * names the CPUs the machine really supports. An entry may restrict itself to
+ * one exact cpu_type and may be made conditional on machine state through
+ * `available`. */
+typedef struct _machine_cpu_ {
     uint32_t       package;
     const uint8_t *block;
     uint32_t       cpu_type;                 /* 0 = any CPU type the package allows */
-    int (*cond)(const machine_t *machine);   /* NULL = always */
+    int (*available)(const machine_t *machine); /* NULL = always available */
     uint32_t       min_bus;
     uint32_t       max_bus;
     uint16_t       min_voltage;
     uint16_t       max_voltage;
     float          min_multi;
     float          max_multi;
-} cpu_allow_t;
-
-typedef struct _machine_cpu_ {
-    uint32_t            package;
-    const uint8_t      *block;
-    const cpu_allow_t  *allow;
-    uint32_t            min_bus;
-    uint32_t            max_bus;
-    uint16_t            min_voltage;
-    uint16_t            max_voltage;
-    float               min_multi;
-    float               max_multi;
 } machine_cpu_t;
 
 typedef struct _machine_memory_ {
@@ -382,6 +367,10 @@ struct _machine_ {
     uintptr_t              available_flag;
     uint32_t             (*gpio_acpi_handler)(uint8_t write, uint32_t val);
     const machine_cpu_t    cpu;
+    /* Additional CPU configurations the machine accepts. Together with `cpu`
+     * they are the machine's complete CPU policy: a CPU matching no entry is
+     * not eligible. NULL when `cpu` alone describes the machine. */
+    const machine_cpu_t   *cpu_extra;
     /* Boards that stretch I/O cycles beyond the CPU's standard count declare
      * it here; 0 means use the CPU default. */
     int                    cpu_io_cycles;

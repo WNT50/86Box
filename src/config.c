@@ -723,8 +723,8 @@ load_machine(void)
             /* if no exact match was found, use closest matching faster CPU or fastest eligible CPU. */
             cpu = MIN(i, c);
     } else {
-        /* Default, prefer a family the machine's own package covers: an
-           allow-only family (a V30 on a 286 board) must not become the
+        /* Default, prefer a family the machine's own package covers: a family
+           listed only in cpu_extra (a V30 on a 286 board) must not become the
            default just because the catalogue lists it first. */
         c = 0;
         while (cpu_families[c].package) {
