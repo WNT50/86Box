@@ -330,15 +330,39 @@ typedef struct _machine_filter_ {
     const char  id;
 } machine_filter_t;
 
-typedef struct _machine_cpu_ {
+/* The CPU catalogue entry a condition callback may inspect. */
+/* The machine entry; fully defined further below. */
+typedef struct _machine_ machine_t;
+
+/* Additional CPU configuration the machine accepts. The fields mirror
+ * machine_cpu_t above, plus an optional exact cpu_type and a condition
+ * callback on the machine. When a machine declares this list it is that
+ * machine's complete CPU policy: a CPU matching no entry is not eligible.
+ * A condition that only applies to some speeds is expressed by listing those
+ * speeds in their own entries, each with the condition it needs. */
+typedef struct _cpu_allow_ {
     uint32_t       package;
     const uint8_t *block;
+    uint32_t       cpu_type;                 /* 0 = any CPU type the package allows */
+    int (*cond)(const machine_t *machine);   /* NULL = always */
     uint32_t       min_bus;
     uint32_t       max_bus;
     uint16_t       min_voltage;
     uint16_t       max_voltage;
     float          min_multi;
     float          max_multi;
+} cpu_allow_t;
+
+typedef struct _machine_cpu_ {
+    uint32_t            package;
+    const uint8_t      *block;
+    const cpu_allow_t  *allow;
+    uint32_t            min_bus;
+    uint32_t            max_bus;
+    uint16_t            min_voltage;
+    uint16_t            max_voltage;
+    float               min_multi;
+    float               max_multi;
 } machine_cpu_t;
 
 typedef struct _machine_memory_ {
@@ -347,7 +371,7 @@ typedef struct _machine_memory_ {
     int      step;
 } machine_memory_t;
 
-typedef struct _machine_ {
+struct _machine_ {
     const char            *name;
     const char            *internal_name;
     uint32_t               type;
@@ -418,7 +442,7 @@ typedef struct _machine_ {
     void                  *scsi_device;
 #endif
     const char            *aliases[16];
-} machine_t;
+};
 
 /* Global variables. */
 extern const machine_filter_t machine_types[];
@@ -524,6 +548,7 @@ enum {
 
 extern void            machine_common_init(const machine_t *);
 extern int             machine_pc9801vx_init(const machine_t *);
+extern int             machine_pc9801vx_cpu_upgrade(const machine_t *machine);
 extern int             machine_pc9801bx4_init(const machine_t *);
 #ifdef EMU_DEVICE_H
 extern const device_t pc9801vx_device;

@@ -6192,9 +6192,143 @@ const machine_t machines[] = {
         .available_flag    = MACHINE_AVAILABLE,
         .gpio_acpi_handler = NULL,
         .cpu               = {
-            /* TODO: to make a specific machine type for 286/386 combo motherboards. */
-            .package     = CPU_PKG_8086 | CPU_PKG_286 | CPU_PKG_386SX | CPU_PKG_386DX,
-            .block       = CPU_BLOCK(CPU_8086),
+            .package     = CPU_PKG_286 | CPU_PKG_386SX | CPU_PKG_386DX,
+            /* The machine carries an 80286 (8/10 MHz) and a V30 (8/10 MHz), the
+             * latter selected by DIP switch SW3-8 before power-on, plus 386SX
+             * and 386DX upgrades. This list is the machine's complete CPU
+             * policy; the 486 entries need the timer-check patch. */
+            .allow       = (const cpu_allow_t[]) {
+                {
+                    .package   = CPU_PKG_8086,
+                    .block     = CPU_BLOCK(CPU_8086),
+                    .min_bus   = 8000000,
+                    .max_bus   = 8000000,
+                    .min_multi = 1.0f,
+                    .max_multi = 1.0f
+                },
+                {
+                    .package   = CPU_PKG_8086,
+                    .block     = CPU_BLOCK(CPU_8086),
+                    .min_bus   = 10000000,
+                    .max_bus   = 10000000,
+                    .min_multi = 1.0f,
+                    .max_multi = 1.0f
+                },
+                {
+                    .package   = CPU_PKG_286,
+                    .min_bus   = 8000000,
+                    .max_bus   = 10000000,
+                    .min_multi = 1.0f,
+                    .max_multi = 1.0f
+                },
+                {
+                    .package   = CPU_PKG_386SX,
+                    .cpu_type  = CPU_386SX,
+                    .min_bus   = 16000000,
+                    .max_bus   = 33333333,
+                    .min_multi = 1.0f,
+                    .max_multi = 1.0f
+                },
+                {
+                    .package   = CPU_PKG_386DX,
+                    .cpu_type  = CPU_386DX,
+                    .min_bus   = 16000000,
+                    .max_bus   = 33333333,
+                    .min_multi = 1.0f,
+                    .max_multi = 1.0f
+                },
+                {
+                    .package     = CPU_PKG_386SX,
+                    .cpu_type    = CPU_386SX,
+                    .cond        = machine_pc9801vx_cpu_upgrade,
+                    .min_bus     = 33333334,
+                    .max_bus     = 40000000,
+                    .min_multi   = 1.0f,
+                    .max_multi   = 1.0f
+                },
+                {
+                    .package     = CPU_PKG_386DX,
+                    .cpu_type    = CPU_386DX,
+                    .cond        = machine_pc9801vx_cpu_upgrade,
+                    .min_bus     = 33333334,
+                    .max_bus     = 40000000,
+                    .min_multi   = 1.0f,
+                    .max_multi   = 1.0f
+                },
+                {
+                    .package     = CPU_PKG_SOCKET1,
+                    .cpu_type    = CPU_i486SX,
+                    .cond        = machine_pc9801vx_cpu_upgrade,
+                    .min_bus     = 16000000,
+                    .max_bus     = 100000000,
+                    .min_multi   = 1.0f,
+                    .max_multi   = 1.0f
+                },
+                {
+                    .package     = CPU_PKG_SOCKET1,
+                    .cpu_type    = CPU_i486DX,
+                    .cond        = machine_pc9801vx_cpu_upgrade,
+                    .min_bus     = 16000000,
+                    .max_bus     = 100000000,
+                    .min_multi   = 1.0f,
+                    .max_multi   = 1.0f
+                },
+                {
+                    .package     = CPU_PKG_SOCKET1,
+                    .cpu_type    = CPU_i486DX,
+                    .cond        = machine_pc9801vx_cpu_upgrade,
+                    .min_bus     = 16000000,
+                    .max_bus     = 100000000,
+                    .min_multi   = 2.0f,
+                    .max_multi   = 2.0f
+                },
+                {
+                    .package     = CPU_PKG_SOCKET1,
+                    .cpu_type    = CPU_i486DX_SLENH,
+                    .cond        = machine_pc9801vx_cpu_upgrade,
+                    .min_bus     = 16000000,
+                    .max_bus     = 100000000,
+                    .min_multi   = 3.0f,
+                    .max_multi   = 3.0f
+                },
+                {
+                    .package     = CPU_PKG_SOCKET1,
+                    .cpu_type    = CPU_Am486SX,
+                    .cond        = machine_pc9801vx_cpu_upgrade,
+                    .min_bus     = 16000000,
+                    .max_bus     = 100000000,
+                    .min_multi   = 1.0f,
+                    .max_multi   = 1.0f
+                },
+                {
+                    .package     = CPU_PKG_SOCKET1,
+                    .cpu_type    = CPU_Am486DX,
+                    .cond        = machine_pc9801vx_cpu_upgrade,
+                    .min_bus     = 16000000,
+                    .max_bus     = 100000000,
+                    .min_multi   = 1.0f,
+                    .max_multi   = 1.0f
+                },
+                {
+                    .package     = CPU_PKG_SOCKET1,
+                    .cpu_type    = CPU_Am486DX,
+                    .cond        = machine_pc9801vx_cpu_upgrade,
+                    .min_bus     = 16000000,
+                    .max_bus     = 100000000,
+                    .min_multi   = 2.0f,
+                    .max_multi   = 2.0f
+                },
+                {
+                    .package     = CPU_PKG_SOCKET3,
+                    .cpu_type    = CPU_Am486DX,
+                    .cond        = machine_pc9801vx_cpu_upgrade,
+                    .min_bus     = 16000000,
+                    .max_bus     = 100000000,
+                    .min_multi   = 3.0f,
+                    .max_multi   = 3.0f
+                },
+                { 0 }
+            },
             .min_bus     = 8000000,
             .max_bus     = 33333333,
             .min_voltage = 0,

@@ -15,6 +15,8 @@
 
 #include <86box/86box.h>
 #include "cpu.h"
+#include <86box/ini.h>
+#include <86box/config.h>
 #include <86box/device.h>
 #include <86box/timer.h>
 #include <86box/thread.h>
@@ -3424,6 +3426,16 @@ pc98_machine_init(const machine_t *model, pc98_model_t firmware_model)
     device_add_params(firmware_model == PC98_MODEL_BX4 ? &pc9801bx4_motherboard_device : &pc9801vx_motherboard_device, video);
 
     return 1;
+}
+
+/* CPU-list condition for the VX: the timer-check patch also opens the 40 MHz
+ * 386s and the 486-class upgrades. Read the prospective machine's section,
+ * which Settings may not have saved yet. */
+int
+machine_pc9801vx_cpu_upgrade(const machine_t *machine_s)
+{
+    return machine_s->device &&
+           config_get_int(machine_s->device->name, "skip_timer_checks", 0);
 }
 
 int

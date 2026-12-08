@@ -426,19 +426,30 @@ SettingsMachine::updateCpuChoices(int machineId)
     int   removeRows = modelCpu->rowCount();
     QSignalBlocker cpuSignals(ui->comboBoxCPU);
 
-    int i                    = 0;
-    int eligibleRows         = 0;
-    int selectedCpuFamilyRow = 0;
+    int  i                    = 0;
+    int  eligibleRows         = 0;
+    int  selectedCpuFamilyRow = 0;
+    int  baseCpuFamilyRow     = -1;
+    bool preferredFound       = false;
     Models::Batch cpuRows(modelCpu);
     while (cpu_families[i].package != 0) {
         if (cpu_family_is_eligible(&cpu_families[i], machineId)) {
             cpuRows.add(QString("%1 %2").arg(cpu_families[i].manufacturer, cpu_families[i].name), i);
-            if (&cpu_families[i] == preferredFamily)
+            if ((baseCpuFamilyRow < 0) && cpu_family_is_base(&cpu_families[i], machineId))
+                baseCpuFamilyRow = eligibleRows;
+            if (&cpu_families[i] == preferredFamily) {
                 selectedCpuFamilyRow = eligibleRows;
+                preferredFound       = true;
+            }
             ++eligibleRows;
         }
         ++i;
     }
+    /* An allow-only family is eligible but is not what a fresh machine should
+     * start with, so fall back to the machine's own package when the previous
+     * CPU does not carry over. */
+    if (!preferredFound && (baseCpuFamilyRow >= 0))
+        selectedCpuFamilyRow = baseCpuFamilyRow;
     cpuRows.commit();
     modelCpu->removeRows(0, removeRows);
     ui->comboBoxCPU->setEnabled(eligibleRows > 1);

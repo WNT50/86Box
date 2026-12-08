@@ -531,6 +531,63 @@ cpu_get_family(const char *internal_name)
     return NULL;
 }
 
+/* Alternate CPU profiles declared by a machine entry. The fields mirror the
+ * generic checks below, but the limits are exact: an entry names the CPUs the
+ * machine really supports. The override settings never apply to them. */
+static uint8_t
+cpu_allow_matches(const cpu_allow_t *allow, const cpu_family_t *cpu_family, const CPU *cpu_entry)
+{
+    uint32_t packages = allow->package;
+    uint32_t bus_speed;
+    uint8_t  i;
+
+    if (packages & CPU_PKG_SOCKET3)
+        packages |= CPU_PKG_SOCKET1;
+    else if (packages & CPU_PKG_SLOT1)
+        packages |= CPU_PKG_SOCKET370 | CPU_PKG_SOCKET8;
+
+    if (!(cpu_family->package & packages))
+        return 0;
+
+    if (allow->cpu_type && (allow->cpu_type != cpu_entry->cpu_type))
+        return 0;
+
+    if (allow->block) {
+        i = 0;
+        while (allow->block[i]) {
+            if (allow->block[i++] == cpu_entry->cpu_type)
+                return 0;
+        }
+    }
+
+    bus_speed = cpu_entry->rspeed / cpu_entry->multi;
+
+    if (allow->min_bus && (bus_speed < allow->min_bus))
+        return 0;
+    if (allow->max_bus && (bus_speed > allow->max_bus))
+        return 0;
+
+    if (allow->min_voltage && (cpu_entry->voltage < allow->min_voltage))
+        return 0;
+    if (allow->max_voltage && (cpu_entry->voltage > allow->max_voltage))
+        return 0;
+
+    if (allow->min_multi && (cpu_entry->multi < allow->min_multi))
+        return 0;
+    if (allow->max_multi && (cpu_entry->multi > allow->max_multi))
+        return 0;
+
+    return 1;
+}
+
+/* An entry may name a machine condition; it inspects whatever machine state it
+ * needs. Entries that only apply to some speeds carry their own condition. */
+static int
+cpu_allow_condition_met(const machine_t *machine_s, const cpu_allow_t *allow)
+{
+    return (allow->cond == NULL) || allow->cond(machine_s);
+}
+
 uint8_t
 cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
 {
@@ -541,39 +598,21 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
     uint8_t          i;
     double           multi;
 
-    /* Native PC-98 choices stay bounded even under full override. The VX's
-       firmware patch explicitly enables selected CPU upgrades. Read the
+    /* Native PC-98 choices stay bounded even under full override. Read the
        prospective machine's section: Settings may not have saved it yet. */
     const int allow_override = !(machine_s->bus_flags & MACHINE_PC98);
-    if (machine_s->init == machine_pc9801vx_init) {
-        const device_t *cfg_device = machine_get_device(machine);
-        const int       upgraded   = cfg_device && config_get_int(cfg_device->name, "skip_timer_checks", 0);
-        if (cpu_s->cpu_type <= CPU_286) {
-            /* The V30 in the 8086-class socket and the 80286 both run at 8 or 10 MHz on this board. */
-            if ((cpu_s->rspeed != 8000000 && cpu_s->rspeed != 10000000) || cpu_s->multi != 1.0)
-                return 0;
-        } else {
-            const int   sx       = cpu_s->cpu_type == CPU_386SX && cpu_family->package == CPU_PKG_386SX && (!strcmp(cpu_family->internal_name, "i386sx") || !strcmp(cpu_family->internal_name, "am386sx"));
-            const int   dx       = cpu_s->cpu_type == CPU_386DX && cpu_family->package == CPU_PKG_386DX && (!strcmp(cpu_family->internal_name, "i386dx") || !strcmp(cpu_family->internal_name, "am386dx"));
-            const char *family   = cpu_family->internal_name;
-            const int   intel_sx = !strcmp(family, "i486sx") && cpu_s->cpu_type == CPU_i486SX;
-            const int   intel_dx = (!strcmp(family, "i486dx") || !strcmp(family, "i486dx2")) && cpu_s->cpu_type == CPU_i486DX;
-            /* Intel DX4 uses the SL-enhanced core in the catalogue. Admit
-               that requested family, but not the other enhanced families. */
-            const int      intel_dx4        = !strcmp(family, "idx4") && cpu_s->cpu_type == CPU_i486DX_SLENH;
-            const int      amd_sx           = !strcmp(family, "am486sx") && cpu_s->cpu_type == CPU_Am486SX;
-            const int      amd_dx           = (!strcmp(family, "am486dx") || !strcmp(family, "am486dx2") || !strcmp(family, "am486dx4")) && cpu_s->cpu_type == CPU_Am486DX;
-            const double   expected_multi   = intel_dx4 || !strcmp(family, "am486dx4") ? 3.0 : !strcmp(family, "i486dx2") || !strcmp(family, "am486dx2") ? 2.0
-                                                                                                                                                         : 1.0;
-            const uint32_t expected_package = !strcmp(family, "am486dx4") ? CPU_PKG_SOCKET3 : CPU_PKG_SOCKET1;
-            const int      cpu486           = (intel_sx || intel_dx || intel_dx4 || amd_sx || amd_dx) && (cpu_family->package & expected_package) && cpu_s->multi == expected_multi && cpu_s->rspeed >= 16000000 && cpu_s->rspeed <= 100000000;
-            if (upgraded && cpu486)
+
+    /* Machine-declared CPU profiles. When a machine lists them, the list is
+     * its complete CPU policy: no match means the CPU is not eligible. */
+    if (machine_s->cpu.allow) {
+        const cpu_allow_t *allow = machine_s->cpu.allow;
+        while (allow->package) {
+            if (cpu_allow_condition_met(machine_s, allow) &&
+                cpu_allow_matches(allow, cpu_family, cpu_s))
                 return 1;
-            if (!(sx || dx) || cpu_s->rspeed < 16000000 || cpu_s->rspeed > (upgraded ? 40000000 : 33333333) || cpu_s->multi != 1.0)
-                return 0;
-            if (upgraded)
-                return 1;
+            allow++;
         }
+        return 0;
     }
 
     if (machine_s->init == machine_pc9801bx4_init) {
@@ -713,6 +752,22 @@ cpu_family_is_eligible(const cpu_family_t *cpu_family, int machine)
     }
 
     return 0;
+}
+
+/* True when the machine's own CPU package covers this family. Default CPU
+ * selection uses it so an allow-only family (a V30 on a 286 board) does not
+ * become the default just because the catalogue lists it first. */
+uint8_t
+cpu_family_is_base(const cpu_family_t *cpu_family, int machine)
+{
+    uint32_t packages = machines[machine].cpu.package;
+
+    if (packages & CPU_PKG_SOCKET3)
+        packages |= CPU_PKG_SOCKET1;
+    else if (packages & CPU_PKG_SLOT1)
+        packages |= CPU_PKG_SOCKET370 | CPU_PKG_SOCKET8;
+
+    return !!(cpu_family->package & packages);
 }
 
 void
