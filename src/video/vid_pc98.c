@@ -1913,6 +1913,11 @@ pc98_init(const device_t *info)
             pc98_h98s_patch_timeout(d->ipl);
         }
     }
+    if (d->ipl_h98s) {
+        /* The H98S ITF never writes the FF7 display-enable bit; it relies on
+         * the power-on default, which is "display on" on real hardware. */
+        d->core.video_ff[7] = 1u;
+    }
     if (d->ipl && d->core.model == PC98_MODEL_BX4) {
         d->firmware_banks = pc98_bx4_banks_load();
         if (!d->firmware_banks) {
