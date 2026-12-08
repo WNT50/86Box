@@ -6229,6 +6229,56 @@ const machine_t machines[] = {
         .net_device               = NULL,
         .aliases                  = { "PC-9801VX", "PC98VX", "" }
     },
+    /* NEC PC-H98S (NESA): 80286 workstation on the VX-class C-BUS board.
+       Dual uPD7220 with the H98S ITF/BIOS pair; the text mode doubles the
+       character height, giving 25 rows over 750 raster lines. */
+    {
+        .name              = "[C-BUS] NEC PC-H98S",
+        .internal_name     = "pc9801h98s",
+        .type              = MACHINE_TYPE_286,
+        .chipset           = MACHINE_CHIPSET_PROPRIETARY,
+        .init              = machine_pc9801h98s_init,
+        .p1_handler        = NULL,
+        .gpio_handler      = NULL,
+        .available_flag    = MACHINE_AVAILABLE,
+        .gpio_acpi_handler = NULL,
+        .cpu               = {
+            .package     = CPU_PKG_8086 | CPU_PKG_286 | CPU_PKG_386SX | CPU_PKG_386DX,
+            .block       = CPU_BLOCK(CPU_8086),
+            .min_bus     = 8000000,
+            .max_bus     = 33333333,
+            .min_voltage = 0,
+            .max_voltage = 0,
+            .min_multi   = 0,
+            .max_multi   = 0
+        },
+        .bus_flags = MACHINE_PC98,
+        .flags     = MACHINE_VIDEO_FIXED | MACHINE_KEYBOARD | MACHINE_FDC | MACHINE_MOUSE | MACHINE_LPT_PRI,
+        .ram       = {
+            .min  = 640,
+            .max  = 15360,
+            .step = 128
+        },
+        .nvrmask                  = 0,
+        .jumpered_ecp_dma         = 0,
+        .default_jumpered_ecp_dma = -1,
+        .kbc_device               = NULL,
+        .kbc_params               = 0x00000000,
+        .nvr_device               = NULL,
+        .nvr_params               = 0x00000000,
+        .sio_device               = NULL,
+        .sio_params               = 0x00000000,
+        .kbc_p1                   = 0xff,
+        .gpio                     = 0xffffffff,
+        .gpio_acpi                = 0xffffffff,
+        .device                   = &pc9801vx_device,
+        .kbd_device               = NULL,
+        .fdc_device               = &fdc_pc98_device,
+        .vid_device               = &pc9801h98s_video_device,
+        .snd_device               = NULL,
+        .net_device               = NULL,
+        .aliases                  = { "PC-H98S", "PC98H98S", "NESA", "" }
+    },
     /* NEC PC-9801DA: 386DX-20 (16/20 MHz switchable), C-BUS, 256 KiB ROM
        in two EPROMs (HRC01/HRC02), software DIP switches, onboard 26K
        sound, 2-mode 1.23 MB floppy drives. */

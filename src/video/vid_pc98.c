@@ -51,7 +51,7 @@
 /* 31.47 kHz (port 09A8h bit 0): the VGA-rate dot clock.  The GDCs' word
  * clocks are derived from it, so command execution speeds up with it. */
 #define PC98_DOT_CLOCK_31K_HZ 25175000u
-#define PC98_MAX_LINES        480u
+#define PC98_MAX_LINES        800u
 
 typedef struct pc98_86box_t pc98_86box_t;
 
@@ -1117,16 +1117,22 @@ pc98_render_text(pc98_86box_t *d, const upd7220_t *g,
     if (scroll_rows > 32u)
         scroll_rows = 32u;
 
-    for (unsigned part = 0; part < 4u && back_y < last; part++) {
+    /* Mode bit 3 doubles the character height: the GDC emits AL raster lines
+     * per field and the board shows each of them twice, which is how the H98
+     * reaches 750 lines from AL=376 and LR=15. */
+    const unsigned doubled = !!(g->mode & 0x08u);
+
+    for (unsigned part = 0; part < 4u && (back_y << doubled) < last; part++) {
         upd7220_partition_t area;
         upd7220_get_text_partition(g, part, &area);
         /* PRAM LEN counts raster lines. Loading a new SAD does not restart
          * the character-row clock. Keep its partial-row phase, including
          * the smooth-scroll carry, across area boundaries. */
-        unsigned start = first > back_y ? first - back_y : 0u;
-        for (unsigned line = start; line < area.len && back_y + line < last; line++) {
-            const unsigned y           = back_y + line;
-            const unsigned display_row = y / lr;
+        unsigned start = (first >> doubled) > back_y ? (first >> doubled) - back_y : 0u;
+        for (unsigned line = start; line < area.len && ((back_y + line) << doubled) < last; line++) {
+            const unsigned sline       = back_y + line;
+            const unsigned y           = sline << doubled;
+            const unsigned display_row = sline / lr;
             const int      in_scroll   = scroll && display_row >= scroll_start && display_row - scroll_start < scroll_rows;
             const unsigned source_line = (back_y % lr) + line + (in_scroll ? scroll : 0u);
             const uint32_t source_base = (area.sad + (source_line / lr) * pitch) & 0x0fffu;
@@ -1134,6 +1140,10 @@ pc98_render_text(pc98_86box_t *d, const upd7220_t *g,
             pc98_render_text_scanline(d, g, source_base, pitch, widthmul,
                                       lr, char_size, source_line % lr, y,
                                       cursor_on, blink_off);
+            if (doubled && (y + 1u) < last)
+                pc98_render_text_scanline(d, g, source_base, pitch, widthmul,
+                                          lr, char_size, source_line % lr, y + 1u,
+                                          cursor_on, blink_off);
         }
         /* A zero-length text area is empty and introduces no gap. */
         back_y += area.len;
@@ -1144,8 +1154,10 @@ static unsigned
 pc98_active_height(const pc98_86box_t *d)
 {
     unsigned h = 0u;
-    if (d->core.text_gdc.de && d->core.text_gdc.al)
-        h = d->core.text_gdc.al;
+    if (d->core.text_gdc.de && d->core.text_gdc.al) {
+        const unsigned doubled = !!(d->core.text_gdc.mode & 0x08u);
+        h = (unsigned) d->core.text_gdc.al << doubled;
+    }
     if (d->core.graph_gdc.de && d->core.graph_gdc.al) {
         const unsigned interlace = ((d->core.graph_gdc.mode & 0x09u) == 0x09u) ? 1u : 0u;
         const unsigned gh        = (unsigned) d->core.graph_gdc.al << interlace;
@@ -1718,7 +1730,7 @@ pc98_scan_tick(void *priv)
     /* Sample display memory as the beam enters each active line. Writes to
      * an already scanned row must not redraw that row at frame end. */
     if (d->raster_line >= active_start && d->raster_line < active_end && buffer32) {
-        unsigned interlace = !!(d->core.graph_gdc.mode & 0x08u);
+        unsigned interlace = !!((d->core.graph_gdc.mode & 0x08u) || (d->core.text_gdc.mode & 0x08u));
         unsigned y         = (d->raster_line - active_start) << interlace;
         if (!y) {
             video_wait_for_buffer();
@@ -1779,7 +1791,7 @@ pc98_present_frame(pc98_86box_t *d)
 int
 pc9801_video_firmware_available_for_model(pc98_model_t model)
 {
-    int have_ipl = pc98_ipl_available_for_model(model) || ((model == PC98_MODEL_VX) && pc98_h98s_rom_available());
+    int have_ipl = pc98_ipl_available_for_model(model);
     return have_ipl && pc98_rom_has_size(PC98_FONT_PATH, PC98_FONT_DUMP_SIZE) && pc98_rom_has_size(PC98_KANJI_X01_PATH, 0x8000u) && pc98_rom_has_size(PC98_KANJI_X02_PATH, 0x8000u) && pc98_rom_has_size(PC98_KANJI_X03_PATH, 0x8000u) && pc98_rom_has_size(PC98_KANJI_X04_PATH, 0x8000u);
 }
 
@@ -1805,6 +1817,12 @@ static int
 pc98_bx4_available(void)
 {
     return pc9801_video_firmware_available_for_model(PC98_MODEL_BX4);
+}
+
+static int
+pc98_h98s_available(void)
+{
+    return pc9801_video_firmware_available_for_model(PC98_MODEL_H98S);
 }
 
 /* The Ap2 memory switches sit in battery-backed RAM behind the tail of text
@@ -1902,16 +1920,10 @@ pc98_init(const device_t *info)
     d->override_cpu_type = (d->core.model == PC98_MODEL_VX) && machine_get_config_int("override_cpu_type");
     d->odd_line_level    = (uint16_t) ((machine_get_config_int("odd_line_brightness") * 256) / 100);
     d->ipl   = pc98_ipl_load_for_model(d->core.model);
-    /* H98S firmware takes priority on the VX board; it uses the same two-bank
-     * 96 KiB window, only a different image layout. */
-    if (d->core.model == PC98_MODEL_VX && pc98_h98s_rom_available()) {
-        uint8_t *h98s = pc98_h98s_ipl_load();
-        if (h98s) {
-            free(d->ipl);
-            d->ipl      = h98s;
-            d->ipl_h98s = 1u;
+    if (d->core.model == PC98_MODEL_H98S) {
+        d->ipl_h98s = 1u;
+        if (d->ipl)
             pc98_h98s_patch_timeout(d->ipl);
-        }
     }
     if (d->ipl_h98s) {
         /* The H98S ITF never writes the FF7 display-enable bit; it relies on
@@ -2165,12 +2177,6 @@ pc9801_video_get_model(void *priv)
     return priv ? ((pc98_86box_t *) priv)->core.model : PC98_MODEL_VX;
 }
 
-int
-pc9801_video_is_h98s(void *priv)
-{
-    return priv ? ((pc98_86box_t *) priv)->ipl_h98s : 0;
-}
-
 static const device_config_t pc98_video_config[] = {
     { .name        = "linear_line_doubling",
       .description = "Linear interpolation (200-line graphics)",
@@ -2188,6 +2194,22 @@ const device_t pc9801_video_device = {
     .close         = pc98_close,
     .reset         = pc98_reset,
     .available     = pc98_available,
+    .speed_changed = pc98_speed_changed,
+    .force_redraw  = pc98_force_redraw,
+    .config        = pc98_video_config
+};
+
+/* PC-H98S (NESA): the same dual-GDC board, with its own ITF/BIOS images and
+ * a text mode that doubles the character height (750 lines from AL=376). */
+const device_t pc9801h98s_video_device = {
+    .name          = "NEC PC-H98S dual GDC + GRCG/EGC",
+    .internal_name = "pc9801h98s_video",
+    .flags         = DEVICE_ONBOARD,
+    .local         = PC98_MODEL_H98S,
+    .init          = pc98_init,
+    .close         = pc98_close,
+    .reset         = pc98_reset,
+    .available     = pc98_h98s_available,
     .speed_changed = pc98_speed_changed,
     .force_redraw  = pc98_force_redraw,
     .config        = pc98_video_config

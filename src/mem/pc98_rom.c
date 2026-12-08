@@ -480,6 +480,8 @@ pc98_ipl_available_for_model(pc98_model_t model)
 {
     if (model == PC98_MODEL_VX)
         return pc98_ipl_available();
+    if (model == PC98_MODEL_H98S)
+        return pc98_h98s_rom_available();
     if (model == PC98_MODEL_AP2)
         return pc9821ap2_ipl_available();
     if (model == PC98_MODEL_DA)
@@ -518,6 +520,8 @@ pc98_ipl_load_for_model(pc98_model_t model)
 {
     if (model == PC98_MODEL_VX)
         return pc98_ipl_load();
+    if (model == PC98_MODEL_H98S)
+        return pc98_h98s_ipl_load();
     if (model == PC98_MODEL_AP2)
         return pc9821ap2_ipl_load();
     if (model == PC98_MODEL_DA)

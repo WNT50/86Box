@@ -298,7 +298,7 @@ typedef struct pc98_mb_t {
     void         *video_dev;
     pc98_video_t *video;
     pc98_model_t  model;
-    uint8_t       h98s; /* PC-H98S firmware on the VX board */
+    uint8_t       h98s; /* PC-H98S (NESA) motherboard */
     uint8_t       sdip[24];
     uint8_t       sdip_bank;
     uint8_t       display_frequency;
@@ -3721,7 +3721,7 @@ pc98_mb_reset(void *priv)
     pc98_fdc_forget_results(d);
     /* SW3-2 selects the fixed bank or the firmware's startup density.
      * The automatic preference follows the configured internal drives. */
-    if (d->model == PC98_MODEL_VX && d->fdc && !d->h98s) {
+    if (d->model == PC98_MODEL_VX && d->fdc) {
         const int density = d->floppy_startup_density;
         const int one_mb  = density == PC98_FLOPPY_DENSITY_HD ||
                             (density != PC98_FLOPPY_DENSITY_DD && pc98_fdc_prefers_1mb(d->fdc));
@@ -3897,7 +3897,7 @@ pc98_mb_init(const device_t *info)
     d->video_dev = (void *) info->local;
     d->video     = pc9801_video_get_core(d->video_dev);
     d->model     = pc9801_video_get_model(d->video_dev);
-    d->h98s      = (uint8_t) pc9801_video_is_h98s(d->video_dev);
+    d->h98s      = (uint8_t) (d->model == PC98_MODEL_H98S);
     if (d->h98s) {
         pc98_h98s_nvram_load(d);
 
@@ -3930,14 +3930,14 @@ pc98_mb_init(const device_t *info)
      * SW1-3 reads high for a CRT, rather than a plasma display. */
     d->dsw1 = PC98_SW1_1 | PC98_SW1_3;
     d->dsw2 = 0xe3;
-    if ((d->model == PC98_MODEL_VX) && machine_get_config_int("gdc_clock_fast"))
+    if (((d->model == PC98_MODEL_VX) || (d->model == PC98_MODEL_H98S)) && machine_get_config_int("gdc_clock_fast"))
         d->dsw2 &= ~0x80u;
     if (d->video)
         d->video->graph_clock_fast = !(d->dsw2 & 0x80u);
     /* The VX ships with SW3-1 and SW3-2 OFF. BEh D2 reads 0 for automatic
      * switching and D3 reads 1 for the 1MB startup preference. */
     d->dsw3 = PC98_VX_DSW3_DEFAULT;
-    if (d->model == PC98_MODEL_VX) {
+    if ((d->model == PC98_MODEL_VX) || (d->model == PC98_MODEL_H98S)) {
         if (machine_get_config_int("floppy_fixed_ports"))
             d->dsw3 |= 1u;
         d->floppy_startup_density = machine_get_config_int("floppy_startup_density");
@@ -4278,6 +4278,12 @@ int
 machine_pc9801vx_init(const machine_t *model)
 {
     return pc98_machine_init(model, PC98_MODEL_VX);
+}
+
+int
+machine_pc9801h98s_init(const machine_t *model)
+{
+    return pc98_machine_init(model, PC98_MODEL_H98S);
 }
 
 int

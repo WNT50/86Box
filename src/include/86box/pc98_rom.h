@@ -34,10 +34,11 @@ extern "C" {
 #define PC98_ROM_PATH_MAX 512
 
 typedef enum pc98_model_t {
-    PC98_MODEL_VX  = 0,
-    PC98_MODEL_BX4 = 1,
-    PC98_MODEL_DA  = 2,
-    PC98_MODEL_AP2 = 3
+    PC98_MODEL_VX   = 0,
+    PC98_MODEL_BX4  = 1,
+    PC98_MODEL_DA   = 2,
+    PC98_MODEL_AP2  = 3,
+    PC98_MODEL_H98S = 4
 } pc98_model_t;
 
 /* The 486 boards (PC-9821Ap2 and PC-9801BX4) share the newer system-board I/O. */
