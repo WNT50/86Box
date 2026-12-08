@@ -6229,9 +6229,10 @@ const machine_t machines[] = {
         .net_device               = NULL,
         .aliases                  = { "PC-9801VX", "PC98VX", "" }
     },
-    /* NEC PC-H98S (NESA): 80286 workstation on the VX-class C-BUS board.
-       Dual uPD7220 with the H98S ITF/BIOS pair; the text mode doubles the
-       character height, giving 25 rows over 750 raster lines. */
+    /* NEC PC-H98S (NESA): 486SX NESA workstation on the VX-class C-BUS board.
+       Dual uPD7220 with the H98S ITF/BIOS pair.  The machine is normally
+       fitted with the standard 640x400 monitor; the optional H98 high-
+       resolution 1120x750 timing is selected with the SW1-1 monitor switch. */
     {
         .name              = "[C-BUS] NEC PC-H98S",
         .internal_name     = "pc9801h98s",
@@ -6271,7 +6272,7 @@ const machine_t machines[] = {
         .kbc_p1                   = 0xff,
         .gpio                     = 0xffffffff,
         .gpio_acpi                = 0xffffffff,
-        .device                   = &pc9801vx_device,
+        .device                   = &pc9801h98s_device,
         .kbd_device               = NULL,
         .fdc_device               = &fdc_pc98_device,
         .vid_device               = &pc9801h98s_video_device,

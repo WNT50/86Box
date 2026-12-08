@@ -4108,6 +4108,85 @@ const device_t pc9801vx_device = {
     .config        = pc9801vx_config
 };
 
+/* The H98S shares the VX board but has its own monitor-type switch: the
+ * normal 640x400 display is standard, the 1120x750 H98 high-resolution
+ * timing is optional. */
+static const device_config_t pc9801h98s_config[] = {
+    { .name        = "host_keyboard_layout",
+      .description = "Host keyboard mapping",
+      .type        = CONFIG_SELECTION,
+      .default_int = PC98_HOST_KEYS_NATIVE,
+      .selection   = {
+          { .description = "PC-98 key positions", .value = PC98_HOST_KEYS_NATIVE },
+          { .description = "US ANSI symbols (PC-98 keymap)", .value = PC98_HOST_KEYS_US },
+          { .description = "US ANSI symbols (Plamo Linux)", .value = PC98_HOST_KEYS_US_PLAMO },
+          { .description = "" } } },
+    { .name        = "h98s_display",
+      .description = "Monitor type (SW1-1)",
+      .type        = CONFIG_SELECTION,
+      .default_int = 0,
+      .selection   = {
+          { .description = "Normal (640 x 400)", .value = 0 },
+          { .description = "High-resolution (1120 x 750)", .value = 1 },
+          { .description = "" } } },
+    { .name        = "floppy_fixed_ports",
+      .description = "Floppy port switching (SW3-1)",
+      .type        = CONFIG_SELECTION,
+      .default_int = 0,
+      .selection   = {
+          { .description = "Automatic port exchange", .value = 0 },
+          { .description = "Fixed port range", .value = 1 },
+          { .description = "" } } },
+    { .name        = "floppy_startup_density",
+      .description = "Floppy density preference (SW3-2)",
+      .type        = CONFIG_SELECTION,
+      .default_int = PC98_FLOPPY_DENSITY_AUTO,
+      .selection   = {
+          { .description = "From configured drives", .value = PC98_FLOPPY_DENSITY_AUTO },
+          { .description = "1 MB (2HD)", .value = PC98_FLOPPY_DENSITY_HD },
+          { .description = "640 KB (2DD)", .value = PC98_FLOPPY_DENSITY_DD },
+          { .description = "" } } },
+    { .name        = "odd_line_brightness",
+      .description = "Odd raster brightness (200-line mode)",
+      .type        = CONFIG_SELECTION,
+      .default_int = 0,
+      .selection   = {
+          { .description = "0% (black)", .value = 0 },
+          { .description = "25%", .value = 25 },
+          { .description = "50%", .value = 50 },
+          { .description = "75%", .value = 75 },
+          { .description = "100%", .value = 100 },
+          { .description = "" } } },
+    { .name        = "",
+      .description = "Compatibility",
+      .type        = CONFIG_ADVANCED },
+    { .name        = "continuous_vrtc",
+      .description = "Raise IRQ 2 on every vertical retrace",
+      .type        = CONFIG_BINARY,
+      .default_int = 1 },
+    { .name        = "skip_timer_checks",
+      .description = "Skip BIOS timer checks (CPU upgrades)",
+      .type        = CONFIG_BINARY,
+      .default_int = 1 },
+    { .name        = "",
+      .type        = CONFIG_ADVANCED },
+    { .name        = "gdc_clock_fast",
+      .description = "Graphics GDC clock (SW2-8)",
+      .type        = CONFIG_SELECTION,
+      .default_int = 0,
+      .selection   = {
+          { .description = "2.5 MHz", .value = 0 },
+          { .description = "5 MHz", .value = 1 },
+          { .description = "" } } },
+    { .name = "", .type = CONFIG_END }
+};
+
+const device_t pc9801h98s_device = {
+    .name          = "NEC PC-H98S",
+    .internal_name = "pc9801h98s",
+    .config        = pc9801h98s_config
+};
+
 /* Same with PC-9801VX's mapping function. These also apply to other PC-98 machines. */
 static const device_config_t pc9801bx4_config[] = {
     { .name        = "host_keyboard_layout",

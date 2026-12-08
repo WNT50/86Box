@@ -1889,6 +1889,24 @@ pc98_da_available(void)
     return pc9801_video_firmware_available_for_model(PC98_MODEL_DA);
 }
 
+/* Replace the ITF's default text timing table with the standard PC-98
+ * 640x400 parameters.  The H98S has a normal-mode 640x400 display, but its
+ * ITF programs the 750-line H98 high-resolution timing (mode 18h, AL=376,
+ * CL=14) whenever it skips the normal hand-off.  These eight bytes are the
+ * PRAM stream the PC-9801VX firmware uses: mode 10h, AL=400 and 8x16 cells. */
+static void
+pc98_h98s_patch_normal_text(uint8_t *ipl)
+{
+    static const uint8_t timing[8] = { 0x10, 0x4e, 0x07, 0x25, 0x07, 0x07, 0x90, 0x65 };
+    uint8_t             *p          = ipl + 0x0e79fu;
+
+    if ((p[0] == 0x18) && (p[1] == 0x26) && (p[6] == 0x77) && (p[7] == 0x6d)) {
+        memcpy(p, timing, sizeof(timing));
+        if (ipl[0x0e797u] == 0x0e)
+            ipl[0x0e797u] = 0x0f;
+    }
+}
+
 /* Experimental: the ITF polls [055Fh] for SASI completion before it has
  * programmed the PIC, so an unresponsive unit stalls the boot.  Turn that
  * test into an unconditional set; the XOR that follows clears it again. */
@@ -1931,8 +1949,11 @@ pc98_init(const device_t *info)
     d->ipl   = pc98_ipl_load_for_model(d->core.model);
     if (d->core.model == PC98_MODEL_H98S) {
         d->ipl_h98s = 1u;
-        if (d->ipl)
+        if (d->ipl) {
             pc98_h98s_patch_timeout(d->ipl);
+            if (!machine_get_config_int("h98s_display"))
+                pc98_h98s_patch_normal_text(d->ipl);
+        }
     }
     if (d->ipl_h98s) {
         /* The H98S ITF never writes the FF7 display-enable bit; it relies on
