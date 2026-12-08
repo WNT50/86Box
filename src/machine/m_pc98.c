@@ -1979,8 +1979,18 @@ pc98_fdc_apply_ctrl(pc98_mb_t *d, uint8_t val,
     /* PC-H98S: on the 1MB interface D5 selects the 500 kbit/s rate.  The ITF
      * raises it in the same write that releases the controller from reset,
      * right before each media command. */
-    const int hd_1mb = (d->h98s && !port_640) ? !!(val & 0x20u)
-                                              : !!(d->fdc_mode & PC98_FDC_MODE_FDE);
+    /* PC-H98S 1MB (92h) interface media probe.  The ITF issues its first
+     * READ ID with D5 clear, i.e. at 250 kbit/s, as a 2DD probe.  On a 2HD
+     * medium that probe legitimately misses, but our sector engine advances
+     * the head past the 2HD IDAM while scanning, so the following 500 kbit/s
+     * READ ID reports R=2 instead of R=1.  The ITF takes that as "no 2HD
+     * medium" and falls back to its 2DD parameter table (EOT=5), truncating
+     * every multi-sector read after the first two sectors.  The 1MB interface
+     * on this machine is the 2HD path (2DD media is served through 640KB), so
+     * run it at 500 kbit/s from the start; D5 then only corroborates it. */
+    const int hd_1mb = (d->h98s && !port_640)
+                           ? 1
+                           : !!(d->fdc_mode & PC98_FDC_MODE_FDE);
 
     if (d->h98s && !port_640)
         d->fdc_hd_1mb = (uint8_t) hd_1mb;
