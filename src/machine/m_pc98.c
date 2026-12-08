@@ -45,6 +45,7 @@
 #include <86box/vid_pc98.h>
 #include <86box/ppi.h>
 #include <86box/pc98_log.h>
+#include <86box/pc98_sasi.h>
 #include <86box/mouse_logibus.h>
 #include <86box/plat.h>
 #include <86box/plat_unused.h>
@@ -297,6 +298,7 @@ typedef struct pc98_mb_t {
     void         *video_dev;
     pc98_video_t *video;
     pc98_model_t  model;
+    uint8_t       h98s; /* PC-H98S firmware on the VX board */
     uint8_t       sdip[24];
     uint8_t       sdip_bank;
     uint8_t       display_frequency;
@@ -310,6 +312,7 @@ typedef struct pc98_mb_t {
     uint8_t fdc_ctrl_640;
     uint8_t fry_640; /* 640KB interface FRY latch */
     uint8_t fdc_mode;
+    uint8_t fdc_hd_1mb; /* PC-H98S: 94h D5 latched 500 kbit/s select */
     uint8_t motor_1mb;
     uint8_t motor_640;
     uint8_t motor_on;
@@ -383,6 +386,21 @@ typedef struct pc98_mb_t {
     uint8_t    rs_irq_pending;
     uint8_t    dsw1;
     uint8_t    dsw2;
+    /* H98S 468h legacy serial memory-switch readout position. */
+    uint8_t    memsw_index;
+    /* PC-H98S paged configuration EEPROM: 468h data, 46Ah mode, 46Ch page.
+     * The ITF and the reference disk both use 256-byte pages; page 0 holds
+     * the device-present bitmap, 8/10h the device entries, 4 the boot setup. */
+    uint8_t    nvram[32][256];
+    uint8_t    nvram_page;
+    uint8_t    nvram_off;
+    uint8_t    nvram_mode;
+    uint8_t    nvram_dirty;
+    /* PC-H98S SASI host (ports 80h/82h).  The ITF carries its own driver, so
+     * this only needs the protocol core and a backing store - no board ROM. */
+    pc98_sasi_t *sasi;
+    uint8_t     *sasi_ram;
+    uint32_t     sasi_blocks;
     /* System PPI port C output latch.  It lives on the board rather than
      * inside the 8255 - the firmware only ever drives it with bit set/reset
      * commands to 37h - so it is tracked from the raw port writes and is
@@ -1735,6 +1753,17 @@ pc98_fdc_density(pc98_mb_t *d, int is_2hd)
     pc98_fdc_density_for_drive(d, is_2hd, drive);
 }
 
+/* Selected transfer rate/mode for the 1MB interface: the standard PC-98
+ * boards use the BEh FDE latch, the PC-H98S uses D5 of the 94h control
+ * register, which its ITF raises around every media command. */
+static int
+pc98_fdc_1mb_hd(const pc98_mb_t *d)
+{
+    if (d->h98s)
+        return !!d->fdc_hd_1mb;
+    return !!(d->fdc_mode & PC98_FDC_MODE_FDE);
+}
+
 static int
 pc98_fdc_cmd_has_drivesel(uint8_t cmd)
 {
@@ -1808,6 +1837,9 @@ pc98_fdc_apply_core_route(pc98_mb_t *d)
 
     if (!d->fdc)
         return;
+    /* Both boards route the 640KB identity to IRQ10 and the 1MB identity to
+     * IRQ11; on the H98S the ITF installs its FDD ISR (0x55E bits) on INT 13h
+     * for the 1MB interface, the same line the wrapper uses for its seeks. */
     fdc_set_irq(d->fdc, bank ? 11 : 10);
     fdc_set_dma_ch(d->fdc, bank ? 2 : 3);
 }
@@ -1833,6 +1865,7 @@ pc98_fdc_switch_value(pc98_mb_t *d, int port_640)
 }
 
 static void pc98_fdc_forget_results(pc98_mb_t *d);
+static void pc98_h98s_pic_init(void);
 
 /* Motor state.
  *
@@ -1939,6 +1972,14 @@ pc98_fdc_apply_ctrl(pc98_mb_t *d, uint8_t val,
      * assert it through one address, exchange the interface, then release it
      * through the other. Per-port write history is not the old pin level. */
     const int was_in_reset = !(d->fdc->dor & 0x04u);
+    /* PC-H98S: on the 1MB interface D5 selects the 500 kbit/s rate.  The ITF
+     * raises it in the same write that releases the controller from reset,
+     * right before each media command. */
+    const int hd_1mb = (d->h98s && !port_640) ? !!(val & 0x20u)
+                                              : !!(d->fdc_mode & PC98_FDC_MODE_FDE);
+
+    if (d->h98s && !port_640)
+        d->fdc_hd_1mb = (uint8_t) hd_1mb;
 
     if (port_640) {
         d->motor_640 = !!(val & PC98_FDC_640_MTON);
@@ -1949,6 +1990,9 @@ pc98_fdc_apply_ctrl(pc98_mb_t *d, uint8_t val,
     } else {
         d->motor_1mb = 1; /* no motor bit: the drive spins under 765 control */
     }
+
+    if (d->h98s && !port_640)
+        pc98_fdc_density(d, hd_1mb);
 
     pc98_fdc_motor_update(d);
 
@@ -1975,7 +2019,7 @@ pc98_fdc_apply_ctrl(pc98_mb_t *d, uint8_t val,
     if (!in_reset) {
         /* Route is now established before the post-reset IRQ is scheduled. */
         fdc_write(2, dor | 0x04u, d->fdc);
-        pc98_fdc_density(d, !!(d->fdc_mode & PC98_FDC_MODE_FDE));
+        pc98_fdc_density(d, hd_1mb);
         pc98_fdc_apply_dma_gate(d);
     }
 }
@@ -2595,6 +2639,8 @@ static void
 fdc_out(uint16_t port, uint8_t val, void *priv)
 {
     pc98_mb_t *d = (pc98_mb_t *) priv;
+    if (d->h98s)
+        pc98_h98s_pic_init();
     if (!pc98_fdc_port_selected(d, port))
         return;
 
@@ -2712,7 +2758,7 @@ fdc_out(uint16_t port, uint8_t val, void *priv)
                     d->fdc->drive          = (uint8_t) drive;
 
                     pc98_fdc_density_for_drive(
-                        d, !!(d->fdc_mode & PC98_FDC_MODE_FDE), drive);
+                        d, pc98_fdc_1mb_hd(d), drive);
 
                     if (drive >= 4 || !fdd_is_ready(d->fdc->fdd[drive])) {
                         pc98_fdc_complete_not_ready_read_id(d, bank, drvsel);
@@ -2741,7 +2787,7 @@ fdc_out(uint16_t port, uint8_t val, void *priv)
                     if (d->trace_cmd_n == 2u) {
                         d->fdc->drive = val & 3u;
                         pc98_fdc_density_for_drive(
-                            d, !!(d->fdc_mode & PC98_FDC_MODE_FDE), d->fdc->drive);
+                            d, pc98_fdc_1mb_hd(d), d->fdc->drive);
                     }
                     d->wrapper_seek_need--;
                     if (!d->wrapper_seek_need) {
@@ -2760,7 +2806,7 @@ fdc_out(uint16_t port, uint8_t val, void *priv)
                  * correct spindle speed on every command. */
                 if (d->trace_cmd_n == 2u && pc98_fdc_cmd_has_drivesel(d->fdc_cmd))
                     pc98_fdc_density_for_drive(
-                        d, !!(d->fdc_mode & PC98_FDC_MODE_FDE), val & 3u);
+                        d, pc98_fdc_1mb_hd(d), val & 3u);
 
                 fdc_write(5, val, d->fdc);
 
@@ -2793,7 +2839,7 @@ fdc_out(uint16_t port, uint8_t val, void *priv)
 
                 d->fdc_mode = new_mode;
                 if (old_1mb != new_1mb)
-                    pc98_fdc_density(d, new_1mb);
+                    pc98_fdc_density(d, pc98_fdc_1mb_hd(d));
                 pc98_fdc_apply_core_route(d);
                 pc98_fdc_apply_dma_gate(d);
                 return;
@@ -2805,7 +2851,7 @@ fdc_out(uint16_t port, uint8_t val, void *priv)
             /* DENSEL means opposite spindle speeds to 5.25-inch and 3.5-inch
              * dual-RPM mechanisms.  Refresh it even for a select-only write so
              * mixed-form-factor drive pairs cannot inherit each other's RPM. */
-            pc98_fdc_density(d, !!(d->fdc_mode & PC98_FDC_MODE_FDE));
+            pc98_fdc_density(d, pc98_fdc_1mb_hd(d));
             return;
         default:
             return;
@@ -3104,6 +3150,259 @@ a20_has_f6(const pc98_model_t model)
     return PC98_MODEL_IS_486(model) || (model == PC98_MODEL_DA);
 }
 
+/* PC-H98S configuration EEPROM.
+ *
+ * 468h is a data port, 46Ah selects read/write access and 46Ch selects a
+ * 256-byte page.  The reference disk (NECASPFC.ASP) and the ITF itself
+ * (hcz8k[0x8488]) both use that protocol: page 0 carries the device-present
+ * bitmap, pages 8 and 10h hold device entries beginning with the 38 A3
+ * signature, and page 4 is read as the boot setup.  Each page has a checksum
+ * in byte 3 (sum of all 256 bytes = 0FFh).
+ *
+ * The older VX memory-switch window (A3FE2h and friends) keeps its original
+ * eight-byte serial stream, still used by normal PC-9801 firmware. */
+static const uint8_t pc98_memsw_order[8] = { 1, 2, 5, 7, 9, 10, 13, 15 };
+
+static uint8_t
+pc98_h98s_nvram_read(pc98_mb_t *d)
+{
+    uint8_t v = d->nvram[d->nvram_page & 0x1fu][d->nvram_off];
+    d->nvram_off = (uint8_t) (d->nvram_off + 1u);
+    return v;
+}
+
+static uint8_t
+pc98_memsw_in(uint16_t port, void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+    uint8_t    value;
+    (void) port;
+    if (d->h98s)
+        return pc98_h98s_nvram_read(d);
+    if (!d->video)
+        return 0xff;
+    value = d->video->memsw[pc98_memsw_order[d->memsw_index & 7u]];
+    /* The firmware reads eight bytes in a row without touching the
+     * control ports in between, so each read advances the position. */
+    d->memsw_index = (uint8_t) ((d->memsw_index + 1u) & 7u);
+    return value;
+}
+
+static uint16_t
+pc98_memsw_inw(uint16_t port, void *priv)
+{
+    uint16_t lo = pc98_memsw_in(port, priv);
+    uint16_t hi = pc98_memsw_in(port, priv);
+    return (uint16_t) (lo | (hi << 8));
+}
+
+static void
+pc98_memsw_out(uint16_t port, uint8_t val, void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+    if (d->h98s && (port == 0x468u)) {
+        d->nvram[d->nvram_page & 0x1fu][d->nvram_off] = val;
+        d->nvram_off = (uint8_t) (d->nvram_off + 1u);
+        d->nvram_dirty = 1;
+        return;
+    }
+    (void) val;
+    if (port == 0x46au)
+        d->memsw_index = 0;
+}
+
+static void
+pc98_memsw_outw(uint16_t port, uint16_t val, void *priv)
+{
+    pc98_memsw_out(port, (uint8_t) val, priv);
+    pc98_memsw_out(port, (uint8_t) (val >> 8), priv);
+}
+
+static void
+pc98_memsw_ctrl_out(uint16_t port, uint8_t val, void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+
+    if (!d->h98s) {
+        if (port == 0x46au)
+            d->memsw_index = 0;
+        return;
+    }
+    if (port == 0x46au) {
+        d->nvram_mode = val;
+    } else {
+        d->nvram_page = val;
+        d->nvram_off  = 0;
+    }
+}
+
+#define PC98_H98S_NVRAM_FILE "pc98_h98s.nvram"
+
+static void
+pc98_h98s_nvram_default(pc98_mb_t *d)
+{
+    memset(d->nvram, 0, sizeof(d->nvram));
+
+    /* Page 8: mini-floppy interface, reported present when the status word
+     * at offset 38h has bit 14 clear. */
+    d->nvram[8][0]     = 0x38;
+    d->nvram[8][1]     = 0xa3;
+    d->nvram[8][2]     = 0x09;
+    d->nvram[8][3]     = 0x80;
+    d->nvram[8][0x38]  = 0x00;
+    d->nvram[8][0x39]  = 0x00;
+
+    /* Page 10h: SCSI interface, reported present when that bit is set. */
+    d->nvram[0x10][0]    = 0x38;
+    d->nvram[0x10][1]    = 0xa3;
+    d->nvram[0x10][2]    = 0x55;
+    d->nvram[0x10][3]    = 0x80;
+    d->nvram[0x10][0x38] = 0x00;
+    d->nvram[0x10][0x39] = 0x40;
+
+    /* Page 4: boot setup.  The ITF reads eight bytes from it and uses
+     * bit 0 of byte 7 to choose the extended path, then byte 5 as the boot
+     * device code (bits 7..5 must equal 110).  Seed it so the ITF takes that
+     * path instead of falling back to the A3FE2 memory-switch window. */
+    d->nvram[4][5] = 0xc0;
+    d->nvram[4][7] = 0x01;
+
+    d->nvram_page  = 0;
+    d->nvram_off   = 0;
+    d->nvram_mode  = 0;
+    d->nvram_dirty = 0;
+}
+
+static void
+pc98_h98s_nvram_load(pc98_mb_t *d)
+{
+    FILE   *fp;
+    uint8_t buf[sizeof(d->nvram)];
+
+    pc98_h98s_nvram_default(d);
+    fp = nvr_fopen(PC98_H98S_NVRAM_FILE, "rb");
+    if (!fp)
+        return;
+    if (fread(buf, 1, sizeof(buf), fp) == sizeof(buf))
+        memcpy(d->nvram, buf, sizeof(buf));
+    fclose(fp);
+}
+
+static void
+pc98_h98s_nvram_save(pc98_mb_t *d)
+{
+    FILE *fp;
+
+    if (!d->nvram_dirty)
+        return;
+    fp = nvr_fopen(PC98_H98S_NVRAM_FILE, "wb");
+    if (!fp)
+        return;
+    fwrite(d->nvram, 1, sizeof(d->nvram), fp);
+    fclose(fp);
+    d->nvram_dirty = 0;
+}
+
+/* PC-H98S SASI host: the ITF carries its own driver and only needs the
+ * Xebec S1410 protocol on 80h/82h, so the portable core is used directly
+ * without the PC-9801-27 board ROM.  One 1 MiB RAM disk backs unit 0. */
+
+static int
+pc98_h98s_sasi_read(void *priv, unsigned unit, uint32_t lba, uint32_t count,
+                    uint8_t *buf)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+
+    if (!d->h98s || (unit != 0u) || !d->sasi_ram)
+        return 0;
+    if (!count || (lba >= d->sasi_blocks) || (count > d->sasi_blocks - lba))
+        return 0;
+    memcpy(buf, d->sasi_ram + (size_t) lba * PC98_SASI_BLOCK_SIZE,
+           (size_t) count * PC98_SASI_BLOCK_SIZE);
+    return 1;
+}
+
+static int
+pc98_h98s_sasi_write(void *priv, unsigned unit, uint32_t lba, uint32_t count,
+                     const uint8_t *buf)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+
+    if (!d->h98s || (unit != 0u) || !d->sasi_ram)
+        return 0;
+    if (!count || (lba >= d->sasi_blocks) || (count > d->sasi_blocks - lba))
+        return 0;
+    memcpy(d->sasi_ram + (size_t) lba * PC98_SASI_BLOCK_SIZE, buf,
+           (size_t) count * PC98_SASI_BLOCK_SIZE);
+    return 1;
+}
+
+static uint32_t
+pc98_h98s_sasi_capacity(void *priv, unsigned unit)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+
+    return (d->h98s && (unit == 0u)) ? d->sasi_blocks : 0u;
+}
+
+/* The H98S wires its built-in SASI completion to slave IR1 (86Box's flattened
+ * IRQ9), whose vector is INT 11h; the ITF handler at hcz8k[0x1BF15] sets
+ * [055Fh] bit 0 from the status phase. */
+/* The ITF reaches its first FDD/SASI completion before the PIC ICW setup at
+ * hcz8k[0x9F23] has run, so install the documented PC-H98 vectors
+ * (master 08h / slave 10h, cascade on IR7) from the device side. */
+static void
+pc98_h98s_pic_init(void)
+{
+    if ((pic.icw2 == 0x08u) && (pic2.icw2 == 0x10u))
+        return;
+
+    pic_write(0, 0x11, &pic);
+    pic_write(1, 0x08, &pic);
+    pic_write(1, 0x80, &pic);
+    pic_write(1, 0x1d, &pic);
+    pic_write(0, 0x11, &pic2);
+    pic_write(1, 0x10, &pic2);
+    pic_write(1, 0x07, &pic2);
+    pic_write(1, 0x09, &pic2);
+}
+
+static void
+pc98_h98s_sasi_irq(void *priv, int level)
+{
+    (void) priv;
+    if (level)
+        pc98_h98s_pic_init();
+    if (level)
+        picint(1u << 9);
+    else
+        picintc(1u << 9);
+}
+
+static uint8_t
+pc98_h98s_sasi_in(uint16_t port, void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+
+    if (!d->sasi)
+        return 0xff;
+    return (port == 0x80u) ? pc98_sasi_data_in(d->sasi)
+                           : pc98_sasi_status_in(d->sasi);
+}
+
+static void
+pc98_h98s_sasi_out(uint16_t port, uint8_t val, void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+
+    if (!d->sasi)
+        return;
+    if (port == 0x80u)
+        pc98_sasi_data_out(d->sasi, val);
+    else
+        pc98_sasi_ctrl_out(d->sasi, val);
+}
+
 static uint8_t
 a20_in(uint16_t port, void *priv)
 {
@@ -3327,7 +3626,21 @@ pc98_install_io(pc98_mb_t *d)
         io_sethandler(0xf0, 1, NULL, NULL, NULL, pc98_cpu_reset_out, NULL, NULL, d);
 
     io_sethandler(0xf2, 1, a20_in, NULL, NULL, a20_out, NULL, NULL, d);
-    if (a20_has_f6(d->model))
+    if (d->h98s) {
+        io_sethandler(0x0468, 1, pc98_memsw_in, pc98_memsw_inw, NULL,
+                      pc98_memsw_out, pc98_memsw_outw, NULL, d);
+        io_sethandler(0x046a, 1, NULL, NULL, NULL, pc98_memsw_ctrl_out, NULL, NULL, d);
+        io_sethandler(0x046c, 1, NULL, NULL, NULL, pc98_memsw_ctrl_out, NULL, NULL, d);
+        io_sethandler(0x0080, 1, pc98_h98s_sasi_in, NULL, NULL,
+                      pc98_h98s_sasi_out, NULL, NULL, d);
+        io_sethandler(0x0082, 1, pc98_h98s_sasi_in, NULL, NULL,
+                      pc98_h98s_sasi_out, NULL, NULL, d);
+    } else {
+        io_sethandler(0x0468, 1, pc98_memsw_in, NULL, NULL, NULL, NULL, NULL, d);
+        io_sethandler(0x046a, 1, NULL, NULL, NULL, pc98_memsw_out, NULL, NULL, d);
+        io_sethandler(0x046c, 1, NULL, NULL, NULL, pc98_memsw_out, NULL, NULL, d);
+    }
+    if (a20_has_f6(d->model) || d->h98s)
         io_sethandler(0xf6, 1, a20_in, NULL, NULL, a20_out, NULL, NULL, d);
     if (PC98_MODEL_IS_486(d->model)) {
         io_sethandler(0x0534, 1, pc98_i486_cpu_mode_in, NULL, NULL, NULL, NULL, NULL, d);
@@ -3394,7 +3707,7 @@ pc98_mb_reset(void *priv)
     pc98_fdc_forget_results(d);
     /* SW3-2 selects the fixed bank or the firmware's startup density.
      * The automatic preference follows the configured internal drives. */
-    if (d->model == PC98_MODEL_VX && d->fdc) {
+    if (d->model == PC98_MODEL_VX && d->fdc && !d->h98s) {
         const int density = d->floppy_startup_density;
         const int one_mb  = density == PC98_FLOPPY_DENSITY_HD ||
                             (density != PC98_FLOPPY_DENSITY_DD && pc98_fdc_prefers_1mb(d->fdc));
@@ -3405,11 +3718,21 @@ pc98_mb_reset(void *priv)
     d->fdc_3mode_144[0]  = 0;
     d->fdc_3mode_144[1]  = 0;
     d->nmi_ff            = 0;
+    if (d->h98s) {
+        pc98_h98s_pic_init();
+        if (d->sasi)
+            pc98_sasi_reset(d->sasi);
+    }
     picintc((1u << 0) | (1u << 1) | (1u << 2) | (1u << 4) | (1u << 10) | (1u << 11));
     /* Power-on state: both shutdown flags inactive, so the reset entry point
      * takes the cold-boot path instead of trying to resume through a stack
      * that does not exist yet. */
     d->sys_port_c = PC98_SYS_C_RESET;
+    /* 386-class firmware checks 0x501 bit 3 before choosing the ITF
+     * hand-off trampoline; leaving it clear sends it to the short FD80
+     * segment.  The board latches this at power-on. */
+    if (cpu_s && (cpu_s->cpu_type >= CPU_386SX))
+        mem_writeb_phys(0x501u, mem_readb_phys(0x501u) | 0x08u);
     d->rtc_ctrl   = 0;
     pc98_rtc_reset(&d->rtc);
     d->rs_irq_mask = d->rs_irq_pending = 0;
@@ -3477,6 +3800,12 @@ pc98_mb_close(void *priv)
     speaker_set_pc98_state(0, 0);
     if (PC98_MODEL_IS_486(d->model) || (d->model == PC98_MODEL_DA))
         pc98_sdip_save(d);
+    if (d->h98s)
+        pc98_h98s_nvram_save(d);
+    free(d->sasi);
+    free(d->sasi_ram);
+    d->sasi     = NULL;
+    d->sasi_ram = NULL;
     pc98_log("[PC98-SHUTDOWN-CPU] CS:IP=%04X:%04X AX=%04X BX=%04X CX=%04X DX=%04X SP=%04X BP=%04X SI=%04X DI=%04X DS=%04X ES=%04X SS=%04X\n",
           CS, (uint16_t) cpu_state.pc, AX, BX, CX, DX, SP, BP, SI, DI, DS, ES, SS);
 #if PC98_LOG_ENABLED
@@ -3554,6 +3883,32 @@ pc98_mb_init(const device_t *info)
     d->video_dev = (void *) info->local;
     d->video     = pc9801_video_get_core(d->video_dev);
     d->model     = pc9801_video_get_model(d->video_dev);
+    d->h98s      = (uint8_t) pc9801_video_is_h98s(d->video_dev);
+    if (d->h98s) {
+        pc98_h98s_nvram_load(d);
+
+        d->sasi_blocks = 0x1000u; /* 1 MiB / 256-byte SASI blocks */
+        d->sasi_ram    = (uint8_t *) calloc(d->sasi_blocks, PC98_SASI_BLOCK_SIZE);
+        d->sasi        = (pc98_sasi_t *) calloc(1, sizeof(*d->sasi));
+        if (d->sasi && d->sasi_ram) {
+            const pc98_sasi_ops_t ops = {
+                .read_blocks  = pc98_h98s_sasi_read,
+                .write_blocks = pc98_h98s_sasi_write,
+                .capacity     = pc98_h98s_sasi_capacity,
+                .set_irq      = pc98_h98s_sasi_irq,
+                .priv         = d,
+            };
+            pc98_sasi_init(d->sasi, &ops);
+            pc98_sasi_set_unit_dip(d->sasi, 0u, 0u);
+            pc98_sasi_set_unit_dip(d->sasi, 1u, PC98_SASI_DIP_DISCONNECTED);
+        } else {
+            free(d->sasi);
+            free(d->sasi_ram);
+            d->sasi      = NULL;
+            d->sasi_ram  = NULL;
+            d->sasi_blocks = 0;
+        }
+    }
     d->host_keyboard_layout = machine_get_config_int("host_keyboard_layout");
     /* VX factory DIP defaults.  In particular SW2 bit 1 must be 1: a zero
      * selects Terminal Mode and the firmware intentionally avoids the normal
@@ -3596,6 +3951,11 @@ pc98_mb_init(const device_t *info)
             pc98_sdip_translate(d);
         }
     }
+    /* The H98S ships with 2HD drives and wires SW3-1/SW3-2 to the fixed 1MB
+     * FDC interface.  Its ITF talks to 90h/92h/94h directly from the first
+     * boot attempt, so the 640KB identity must not be the power-on default. */
+    if (d->h98s)
+        d->dsw3 |= 3u;
 
     ppi_ctx_sys.mb      = d;
     ppi_ctx_sys.which   = 0;

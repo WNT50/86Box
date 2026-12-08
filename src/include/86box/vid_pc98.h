@@ -17,6 +17,12 @@ extern "C" {
 #define PC98_GVRAM_WORDS     0x4000u
 #define PC98_IPL_WINDOW_SIZE 0x18000u
 #define PC98_IPL_REGION_SIZE 0x30000u
+/* PC-H98S: the 96 KiB window is banked in two pieces, 64 KiB at F0000-FFFFF
+ * and 32 KiB at E8000-EFFFF, picked from four 64 KiB halves of the two
+ * 128 KiB chips.  The region holds those four banks. */
+#define PC98_IPL_H98S_REGION_SIZE 0x40000u
+#define PC98_IPL_HIGH_SIZE        0x10000u
+#define PC98_IPL_LOW_SIZE         0x08000u
 /* Backward source compatibility: the visible CPU IPL window is 96 KiB. */
 #define PC98_IPL_ROM_SIZE      PC98_IPL_WINDOW_SIZE
 #define PC98_FONT_DUMP_SIZE    0x46800u
@@ -194,6 +200,8 @@ extern int            pc9801_video_firmware_available(void);
 extern int            pc9801_video_firmware_available_for_model(pc98_model_t model);
 pc98_video_t         *pc9801_video_get_core(void *priv);
 pc98_model_t          pc9801_video_get_model(void *priv);
+/* Non-zero when the loaded firmware is the PC-H98S ITF/BIOS pair. */
+int                   pc9801_video_is_h98s(void *priv);
 /* Any write at motherboard port 64h rearms the next CRTV interrupt. */
 void pc9801_video_vrtc_reset(void *priv);
 /* Port 09A8h scan-rate select: bit 0 set for 31.47 kHz, clear for 24.83 kHz. */

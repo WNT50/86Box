@@ -92,17 +92,25 @@ struct pc98_86box_t {
     uint8_t         *firmware_banks;
     const uint8_t   *ide_bios;
     uint8_t          ipl_bank;
+    uint8_t          ipl_h98s;
     uint8_t          flash_bank;
     uint8_t          ems[0x10000];
     uint8_t          backup_ram[PC98_BACKUP_RAM_SIZE];
     mem_mapping_t    ipl_low_map;
     mem_mapping_t    tvram_map;
     mem_mapping_t    cg_map;
+    /* PC-H98S additionally exposes the text and CG windows at E0000h and
+     * E4000h; the normal A0000h/A4000h windows stay mapped as well. */
+    mem_mapping_t    tvram_hi_map;
+    mem_mapping_t    cg_hi_map;
     mem_mapping_t    gvram_map[6];
+    /* Four extra plane windows for the PC-H98S 128 KiB GVRAM block. */
+    mem_mapping_t    gvram_hi_map[4];
     mem_mapping_t    ipl_high_map;
     mem_mapping_t    ipl_reset_map;
     mem_mapping_t    ide_bios_map;
     pc98_plane_map_t plane_map[6];
+    pc98_plane_map_t plane_hi_map[4];
 };
 
 static void pc98_gdc_sync(pc98_86box_t *d);
@@ -575,6 +583,13 @@ ipl_rb(uint32_t addr, void *priv)
     uint32_t      off = pc98_ipl_window_offset(addr);
     if (!d->ipl || off >= PC98_IPL_WINDOW_SIZE)
         return 0xff;
+    if (d->ipl_h98s) {
+        /* Only F0000-FFFFF is banked; bank 0E (E8000-EFFFF) is not
+         * modelled and reads as erased. */
+        if (off < PC98_IPL_LOW_SIZE)
+            return 0xff;
+        return d->ipl[(uint32_t) d->ipl_bank * PC98_IPL_HIGH_SIZE + (off - PC98_IPL_LOW_SIZE)];
+    }
     if (d->firmware_banks && d->flash_bank < 8 && off >= 0x10000u)
         return d->firmware_banks[d->flash_bank * PC98_BX4_BANK_SIZE + off - 0x10000u];
     return d->ipl[(uint32_t) d->ipl_bank * PC98_IPL_WINDOW_SIZE + off];
@@ -644,6 +659,30 @@ ipl_bank_out(uint16_t port, uint8_t val, void *priv)
 {
     pc98_86box_t *d = (pc98_86box_t *) priv;
     (void) port;
+    if (d->ipl_h98s) {
+        /* The two chips wire their 64 KiB halves to opposite polarities, so
+         * the four banks are spelled out: 0x10 puts the ITF reset entry at
+         * F800:0000 (hcz8k[0x18000]) and 0x02 the BIOS entry the ITF hands
+         * over to at FD80:0002 (hcz7k[0xD802]). */
+        switch (val & 0x1au) {
+            case 0x10u:
+                d->ipl_bank = 0u;
+                break;
+            case 0x18u:
+                d->ipl_bank = 1u;
+                break;
+            case 0x02u:
+                d->ipl_bank = 0u;
+                break;
+            case 0x12u:
+                d->ipl_bank = 2u;
+                break;
+            default:
+                return;
+        }
+        d->flash_bank = 0xffu;
+        return;
+    }
     if (((val & 0xf0u) == 0x00u || (val & 0xf0u) == 0x10u) && ((val & 0xedu) == 0x00u)) {
         uint8_t bank = (val >> 1) & 1u;
         /* The VX ITF reports a 286 even with a CPU upgrade. Update only the
@@ -1740,7 +1779,7 @@ pc98_present_frame(pc98_86box_t *d)
 int
 pc9801_video_firmware_available_for_model(pc98_model_t model)
 {
-    int have_ipl = pc98_ipl_available_for_model(model);
+    int have_ipl = pc98_ipl_available_for_model(model) || ((model == PC98_MODEL_VX) && pc98_h98s_rom_available());
     return have_ipl && pc98_rom_has_size(PC98_FONT_PATH, PC98_FONT_DUMP_SIZE) && pc98_rom_has_size(PC98_KANJI_X01_PATH, 0x8000u) && pc98_rom_has_size(PC98_KANJI_X02_PATH, 0x8000u) && pc98_rom_has_size(PC98_KANJI_X03_PATH, 0x8000u) && pc98_rom_has_size(PC98_KANJI_X04_PATH, 0x8000u);
 }
 
@@ -1823,6 +1862,20 @@ pc98_da_available(void)
     return pc9801_video_firmware_available_for_model(PC98_MODEL_DA);
 }
 
+/* Experimental: the ITF polls [055Fh] for SASI completion before it has
+ * programmed the PIC, so an unresponsive unit stalls the boot.  Turn that
+ * test into an unconditional set; the XOR that follows clears it again. */
+static void
+pc98_h98s_patch_timeout(uint8_t *ipl)
+{
+    uint8_t *p = ipl + 0x0be2bu; /* chip 1BE2Bh = bank 0, offset BE2Bh */
+
+    if ((p[0] == 0xf6) && (p[1] == 0x06) && (p[2] == 0x5f) && (p[3] == 0x05) && (p[4] == 0x01)) {
+        p[0] = 0x80; /* or byte ptr [055Fh], 1 */
+        p[1] = 0x0e;
+    }
+}
+
 static void *
 pc98_init(const device_t *info)
 {
@@ -1849,6 +1902,17 @@ pc98_init(const device_t *info)
     d->override_cpu_type = (d->core.model == PC98_MODEL_VX) && machine_get_config_int("override_cpu_type");
     d->odd_line_level    = (uint16_t) ((machine_get_config_int("odd_line_brightness") * 256) / 100);
     d->ipl   = pc98_ipl_load_for_model(d->core.model);
+    /* H98S firmware takes priority on the VX board; it uses the same two-bank
+     * 96 KiB window, only a different image layout. */
+    if (d->core.model == PC98_MODEL_VX && pc98_h98s_rom_available()) {
+        uint8_t *h98s = pc98_h98s_ipl_load();
+        if (h98s) {
+            free(d->ipl);
+            d->ipl      = h98s;
+            d->ipl_h98s = 1u;
+            pc98_h98s_patch_timeout(d->ipl);
+        }
+    }
     if (d->ipl && d->core.model == PC98_MODEL_BX4) {
         d->firmware_banks = pc98_bx4_banks_load();
         if (!d->firmware_banks) {
@@ -1864,7 +1928,7 @@ pc98_init(const device_t *info)
         free(d);
         return NULL;
     }
-    if (d->core.model == PC98_MODEL_VX && machine_get_config_int("skip_timer_checks") && pc98_bios_patch_vx_timer(d->ipl + 0x10000u, 0x8000u) == PC98_BIOS_PATCH_UNSUPPORTED) {
+    if (d->core.model == PC98_MODEL_VX && !d->ipl_h98s && machine_get_config_int("skip_timer_checks") && pc98_bios_patch_vx_timer(d->ipl + 0x10000u, 0x8000u) == PC98_BIOS_PATCH_UNSUPPORTED) {
         ui_msgbox_header(MBX_ERROR, "PC-9801VX BIOS timer patch",
                          "The loaded VX BIOS revision is not supported by the timer patch. "
                          "Disable Skip BIOS timer checks to start with the original firmware.");
@@ -1902,7 +1966,7 @@ pc98_init(const device_t *info)
     pclog("\n");
 #endif
     d->core.ipl_rom  = d->ipl;
-    d->core.ipl_size = PC98_IPL_REGION_SIZE;
+    d->core.ipl_size = d->ipl_h98s ? PC98_IPL_H98S_REGION_SIZE : PC98_IPL_REGION_SIZE;
     d->core.owns_ipl = 0;
 
     if (d->core.model == PC98_MODEL_AP2) {
@@ -1942,7 +2006,13 @@ pc98_init(const device_t *info)
                     NULL, MEM_MAPPING_EXTERNAL, d);
 
     static const uint32_t base[6] = { 0x000a8000, 0x000b0000, 0x000b8000, 0x000e0000, 0x00f00000, 0xfff00000};
-    for (unsigned i = 0; i < 6; i++) {
+    /* The H98 series keeps the standard windows but also shows the same
+     * text VRAM and CG window at E0000h/E4000h, and exposes all four GVRAM
+     * planes in the 128 KiB block at C0000h.  Its E0000-E4FFF area is text
+     * and CG, so the VX plane-3 window at E0000h is not installed and
+     * E5000-E7FFF stays unmapped (option-ROM space there is not modelled). */
+    const unsigned planes = d->ipl_h98s ? 3u : 6u;
+    for (unsigned i = 0; i < planes; i++) {
         d->plane_map[i].dev   = d;
         d->plane_map[i].plane = (uint8_t) i;
         if (i >= 4) {
@@ -1957,6 +2027,22 @@ pc98_init(const device_t *info)
             mem_mapping_add(&d->gvram_map[i], base[i], 0x8000,
                             gvram_rb, gvram_rw, gvram_rl, gvram_wb, gvram_ww, gvram_wl,
                             NULL, MEM_MAPPING_EXTERNAL, &d->plane_map[i]);
+        }
+    }
+    if (d->ipl_h98s) {
+        mem_mapping_add(&d->tvram_hi_map, 0x000e0000, 0x4000,
+                        tvram_rb, tvram_rw, NULL, tvram_wb, tvram_ww, NULL,
+                        NULL, MEM_MAPPING_EXTERNAL, d);
+        mem_mapping_add(&d->cg_hi_map, 0x000e4000, 0x1000,
+                        cg_rb, cg_rw, NULL, cg_wb, cg_ww, NULL,
+                        NULL, MEM_MAPPING_EXTERNAL, d);
+        static const uint32_t h98_base[4] = { 0x000c0000, 0x000c8000, 0x000d0000, 0x000d8000 };
+        for (unsigned i = 0; i < 4; i++) {
+            d->plane_hi_map[i].dev   = d;
+            d->plane_hi_map[i].plane = (uint8_t) i;
+            mem_mapping_add(&d->gvram_hi_map[i], h98_base[i], 0x8000,
+                            gvram_rb, gvram_rw, NULL, gvram_wb, gvram_ww, NULL,
+                            NULL, MEM_MAPPING_EXTERNAL, &d->plane_hi_map[i]);
         }
     }
 
@@ -2072,6 +2158,12 @@ pc98_model_t
 pc9801_video_get_model(void *priv)
 {
     return priv ? ((pc98_86box_t *) priv)->core.model : PC98_MODEL_VX;
+}
+
+int
+pc9801_video_is_h98s(void *priv)
+{
+    return priv ? ((pc98_86box_t *) priv)->ipl_h98s : 0;
 }
 
 static const device_config_t pc98_video_config[] = {

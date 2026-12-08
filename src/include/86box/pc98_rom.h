@@ -52,6 +52,11 @@ const uint8_t *pc98_da_cbus_rom(void);
 /* Exact, complete getitf98 dump; never falls back to VX firmware. */
 uint8_t *pc98_bx4_banks_load(void);
 
+/* PC-H98S: hcz7k_01.bin and hcz8k_01.bin, 128 KiB each, presented as four
+ * 64 KiB banks that port 43Dh selects between.  Returned IPL is heap owned. */
+int      pc98_h98s_rom_available(void);
+uint8_t *pc98_h98s_ipl_load(void);
+
 /* Load VX firmware. Returned IPL is heap owned.
  * Availability and loading use the same exact sizes; partial sets fail closed. */
 int      pc98_rom_read_exact(const char *path, uint8_t *dst, size_t bytes);
