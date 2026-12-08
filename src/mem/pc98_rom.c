@@ -79,9 +79,11 @@ pc98_rom_find(const char *const *candidates, char *out, size_t out_len,
 #define PC9821AP2_BIOS_PATH  "roms/machines/pc9821ap2/bios.rom"
 
 /* PC-H98S firmware dumps.  The H98S runs its ITF and BIOS from four 64 KiB
- * banks; these two 128 KiB chip images hold them. */
-#define PC98_H98S_7K_PATH  "roms/machines/pc9801/hcz7k_01.bin"
-#define PC98_H98S_8K_PATH  "roms/machines/pc9801/hcz8k_01.bin"
+ * banks; these two 128 KiB chip images hold them.  Machine-specific firmware
+ * lives in its own directory; font.rom and the 24256c kanji chips stay in the
+ * shared pc9801 directory the video layer reads. */
+#define PC98_H98S_7K_PATH  "roms/machines/pc9801h98s/hcz7k_01.bin"
+#define PC98_H98S_8K_PATH  "roms/machines/pc9801h98s/hcz8k_01.bin"
 
 /* PC-9801DA: 256 KiB firmware in two 27C010 EPROMs.  HRC02 carries the
  * even byte lane and HRC01 the odd one.  A ready-made 0x30000 IPL, a
