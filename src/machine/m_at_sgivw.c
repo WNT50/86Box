@@ -61,6 +61,47 @@ machine_sgivw_gpio_init(int is_320)
                                      : VW_SIO_GPIO_540_BOARD_REV_001A));
 }
 
+/* The Windows NT display driver reaches the frame buffer through
+   80000000h-87FFFFFFh, which behaves as a cache-inhibited alias of the first
+   128 MB of system memory.  Without the mapping those writes are dropped. */
+static mem_mapping_t sgivw_alias_mapping;
+
+static uint8_t
+sgivw_alias_read8(uint32_t addr, void *priv)
+{
+    return mem_read_ram(addr & 0x7FFFFFFF, priv);
+}
+
+static uint16_t
+sgivw_alias_read16(uint32_t addr, void *priv)
+{
+    return mem_read_ramw(addr & 0x7FFFFFFF, priv);
+}
+
+static uint32_t
+sgivw_alias_read32(uint32_t addr, void *priv)
+{
+    return mem_read_raml(addr & 0x7FFFFFFF, priv);
+}
+
+static void
+sgivw_alias_write8(uint32_t addr, uint8_t val, void *priv)
+{
+    mem_write_ram(addr & 0x7FFFFFFF, val, priv);
+}
+
+static void
+sgivw_alias_write16(uint32_t addr, uint16_t val, void *priv)
+{
+    mem_write_ramw(addr & 0x7FFFFFFF, val, priv);
+}
+
+static void
+sgivw_alias_write32(uint32_t addr, uint32_t val, void *priv)
+{
+    mem_write_raml(addr & 0x7FFFFFFF, val, priv);
+}
+
 static int
 machine_at_sgivw_common_init(const machine_t *model, int is_320)
 {
@@ -101,6 +142,11 @@ machine_at_sgivw_common_init(const machine_t *model, int is_320)
 
         i8255x_set_bia(nic, sgivw_mac);
     }
+
+    mem_mapping_add(&sgivw_alias_mapping, 0x80000000, 0x08000000,
+                    sgivw_alias_read8, sgivw_alias_read16, sgivw_alias_read32,
+                    sgivw_alias_write8, sgivw_alias_write16, sgivw_alias_write32,
+                    NULL, MEM_MAPPING_EXTERNAL, NULL);
 
     return ret;
 }
