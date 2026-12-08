@@ -1117,9 +1117,14 @@ pc98_render_text(pc98_86box_t *d, const upd7220_t *g,
     if (scroll_rows > 32u)
         scroll_rows = 32u;
 
-    /* Mode bit 3 doubles the character height: the GDC emits AL raster lines
-     * per field and the board shows each of them twice, which is how the H98
-     * reaches 750 lines from AL=376 and LR=15. */
+    /* Mode bit 3 is the uPD7220 "interlace repeat" bit: every raster line of
+     * the field is shown twice, so the picture is twice as tall as AL.  The
+     * PC-H98S runs its text GDC with mode 0x18, AL=376 and CL=14 (15-line
+     * characters), and relies on this bit for the 25 rows of 30-dot glyphs
+     * (750 lines) that the PC-9800 Hardware reference manual lists as the
+     * high-resolution text size.  A character line shorter than the glyph
+     * repeats glyph lines the same way (Programmers Bible, character line
+     * count at I/O 74h). */
     const unsigned doubled = !!(g->mode & 0x08u);
 
     for (unsigned part = 0; part < 4u && (back_y << doubled) < last; part++) {
@@ -1730,7 +1735,11 @@ pc98_scan_tick(void *priv)
     /* Sample display memory as the beam enters each active line. Writes to
      * an already scanned row must not redraw that row at frame end. */
     if (d->raster_line >= active_start && d->raster_line < active_end && buffer32) {
-        unsigned interlace = !!((d->core.graph_gdc.mode & 0x08u) || (d->core.text_gdc.mode & 0x08u));
+        /* Graphics needs bit 0 as well (two-field interlace); the text GDC's
+         * repeat bit works on its own (see pc98_render_text()). */
+        const unsigned graph_doubled = ((d->core.graph_gdc.mode & 0x09u) == 0x09u);
+        const unsigned text_doubled  = !!(d->core.text_gdc.mode & 0x08u);
+        unsigned       interlace     = graph_doubled || text_doubled;
         unsigned y         = (d->raster_line - active_start) << interlace;
         if (!y) {
             video_wait_for_buffer();
