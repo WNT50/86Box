@@ -144,6 +144,13 @@ struct pc98_86box_t {
     const uint8_t   *ide_bios;
     uint8_t          ipl_bank;
     uint8_t          ipl_h98s;
+    /* Experiment: the H98S E0000h-E3FFFh window as its own 16 KiB store,
+     * independent of the A0000h text VRAM. */
+    uint16_t         ext_tvram[0x2000];
+    /* Experiment: linear RAM behind the H98S A4000h-A7FFFh window, which
+     * the ITF POST writes and verifies like plain memory. */
+    uint8_t          h98_cgram[0x4000];
+    mem_mapping_t    h98_cgram_map;
     uint8_t          flash_bank;
     uint8_t          ems[0x10000];
     uint8_t          backup_ram[PC98_BACKUP_RAM_SIZE];
@@ -210,7 +217,10 @@ pc98_vram_end(pc98_86box_t *d, unsigned index)
 static uint8_t
 tvram_read_lane(uint32_t addr, pc98_86box_t *d)
 {
-    uint32_t off = (addr - 0xa0000u) & 0x3fffu;
+    /* Experiment: the H98S E0000h-E3FFFh window is its own 16 KiB store,
+     * not an alias of the A0000h text VRAM. */
+    const int      ext = (addr >= 0xe0000u) && (addr < 0xe4000u);
+    const uint32_t off = ext ? (addr - 0xe0000u) : ((addr - 0xa0000u) & 0x3fffu);
 
     /* A3FE2-A3FFF is the firmware memory-switch window.  It occupies the
      * low byte of each word; the high byte remains the ordinary nonexistent
@@ -221,11 +231,13 @@ tvram_read_lane(uint32_t addr, pc98_86box_t *d)
         return d->core.memsw[(off >> 1) & 0x0fu];
     }
 
-    /* Attribute RAM has no odd byte lane on real PC-98 hardware. */
-    if (off >= 0x2000u && (off & 1u))
+    /* Attribute RAM has no odd byte lane on the standard PC-98 text VRAM.
+     * The H98 window is modelled full width: the ITF POST verifies
+     * 0055h-stepped patterns over the whole array. */
+    if (!ext && off >= 0x2000u && (off & 1u))
         return 0xff;
 
-    uint16_t w = d->core.tvram[(off >> 1) & 0x1fffu];
+    uint16_t w = ext ? d->ext_tvram[off >> 1] : d->core.tvram[(off >> 1) & 0x1fffu];
     return (off & 1u) ? (uint8_t) (w >> 8) : (uint8_t) w;
 }
 
@@ -256,16 +268,17 @@ tvram_rw(uint32_t addr, void *priv)
 static void
 tvram_write_lane(uint32_t addr, uint8_t val, pc98_86box_t *d)
 {
-    uint32_t off = (addr - 0xa0000u) & 0x3fffu;
+    const int      ext = (addr >= 0xe0000u) && (addr < 0xe4000u);
+    const uint32_t off = ext ? (addr - 0xe0000u) : ((addr - 0xa0000u) & 0x3fffu);
     if (off >= 0x3fe2u) {
         if (!(off & 1u) && d->core.video_ff[6])
             d->core.memsw[(off >> 1) & 0x0fu] = val;
         return;
     }
-    if (off >= 0x2000u && (off & 1u))
+    if (!ext && off >= 0x2000u && (off & 1u))
         return;
 
-    uint16_t *p = &d->core.tvram[(off >> 1) & 0x1fffu];
+    uint16_t *p = ext ? &d->ext_tvram[off >> 1] : &d->core.tvram[(off >> 1) & 0x1fffu];
     if (off & 1u)
         *p = (uint16_t) ((*p & 0x00ffu) | ((uint16_t) val << 8));
     else
@@ -307,6 +320,33 @@ static uint16_t
 cg_rw(uint32_t addr, void *priv)
 {
     return (uint16_t) (cg_rb(addr, priv) | ((uint16_t) cg_rb(addr + 1u, priv) << 8));
+}
+
+static uint8_t
+h98_cgram_rb(uint32_t addr, void *priv)
+{
+    return ((pc98_86box_t *) priv)->h98_cgram[addr & 0x3fffu];
+}
+
+static uint16_t
+h98_cgram_rw(uint32_t addr, void *priv)
+{
+    const pc98_86box_t *d = priv;
+    const uint32_t      o = addr & 0x3fffu;
+    return (uint16_t) (d->h98_cgram[o] | ((uint16_t) d->h98_cgram[(o + 1u) & 0x3fffu] << 8));
+}
+
+static void
+h98_cgram_wb(uint32_t addr, uint8_t val, void *priv)
+{
+    ((pc98_86box_t *) priv)->h98_cgram[addr & 0x3fffu] = val;
+}
+
+static void
+h98_cgram_ww(uint32_t addr, uint16_t val, void *priv)
+{
+    h98_cgram_wb(addr, (uint8_t) val, priv);
+    h98_cgram_wb(addr + 1u, (uint8_t) (val >> 8), priv);
 }
 
 static void
@@ -1016,9 +1056,12 @@ ipl_bank_out(uint16_t port, uint8_t val, void *priv)
     (void) port;
     if (d->ipl_h98s) {
         /* The two chips wire their 64 KiB halves to opposite polarities, so
-         * the four banks are spelled out: 0x10 puts the ITF reset entry at
-         * F800:0000 (hcz8k[0x18000]) and 0x02 the BIOS entry the ITF hands
-         * over to at FD80:0002 (hcz7k[0xD802]). */
+         * the four banks are spelled out.  0x10 selects the hcz8k high half,
+         * whose reset entry sits at F800:0000 (hcz8k[0x18000]).  The reset
+         * stub then writes 0x02 and jumps through the 0000:04F8 trampoline:
+         * with [0501] bit 3 clear the target is FD80:0002, the BIOS entry
+         * (hcz7k[0xD802]) which is positioned to run at FD80:xxxx, so 0x02
+         * selects the hcz7k low half. */
         switch (val & 0x1au) {
             case 0x10u:
                 d->ipl_bank = 0u;
@@ -1027,7 +1070,7 @@ ipl_bank_out(uint16_t port, uint8_t val, void *priv)
                 d->ipl_bank = 1u;
                 break;
             case 0x02u:
-                d->ipl_bank = 0u;
+                d->ipl_bank = 3u;
                 break;
             case 0x12u:
                 d->ipl_bank = 2u;
@@ -2564,6 +2607,28 @@ pc98_h98s_patch_timeout(uint8_t *ipl)
     }
 }
 
+/* The ITF sums the whole F0000h-FFFFFh window of the bank selected by 43Dh
+ * = 10h (the RAM stub at 1000:1C82, copied from F800:9C82) and reports MAIN
+ * ROM SUM ERROR unless each byte lane adds up to zero.  The unmodified
+ * hcz8k high half balances; the patches above live in that bank, so restore
+ * the balance with two bytes of the alignment padding in front of the FA000h
+ * module (hcz8k[19FFEh], erased to 00h). */
+static void
+pc98_h98s_patch_checksum(uint8_t *ipl)
+{
+    unsigned lo = 0u;
+    unsigned hi = 0u;
+
+    if (ipl[0x99feu] || ipl[0x99ffu])
+        return;
+    for (unsigned i = 0; i < 0x10000u; i += 2u) {
+        lo = (lo + ipl[i]) & 0xffu;
+        hi = (hi + ipl[i + 1u]) & 0xffu;
+    }
+    ipl[0x99feu] = (uint8_t) (0u - lo);
+    ipl[0x99ffu] = (uint8_t) (0u - hi);
+}
+
 static void *
 pc98_init(const device_t *info)
 {
@@ -2600,6 +2665,7 @@ pc98_init(const device_t *info)
             pc98_h98s_patch_timeout(d->ipl);
             if (!machine_get_config_int("h98s_display"))
                 pc98_h98s_patch_normal_text(d->ipl);
+            pc98_h98s_patch_checksum(d->ipl);
         }
     }
     if (d->ipl_h98s) {
@@ -2651,7 +2717,13 @@ pc98_init(const device_t *info)
         }
         cga_interpolate_init();
     }
-    d->ipl_bank   = 0; /* hardware reset enters the ITF bank */
+    /* Hardware reset enters the banked window with the ITF low half selected
+     * (43Dh power-on state 0x18): both hcz8k halves end in "ljmp F800:0000",
+     * and with the low half selected F800:0000 is the 386 cache-init stub
+     * (which reads back and rewrites 43Dh to preserve the bank) leading into
+     * the full ITF main body.  The other machines' ITF lives entirely in the
+     * high half, so they come up with bank 0. */
+    d->ipl_bank   = (d->core.model == PC98_MODEL_H98S) ? 1u : 0u;
     d->flash_bank = 0xffu;
 #if PC98_LOG_ENABLED
     pc98_log("[PC98] IPL reset vector bytes:");
@@ -2754,11 +2826,16 @@ pc98_init(const device_t *info)
         }
     }
     if (d->ipl_h98s) {
+        /* The H98S E0000h window is a 16 KiB text VRAM (E0000h-E3FFFh). */
         mem_mapping_add(&d->tvram_hi_map, 0x000e0000, 0x4000,
                         tvram_rb, tvram_rw, NULL, tvram_wb, tvram_ww, NULL,
                         NULL, MEM_MAPPING_EXTERNAL, d);
         mem_mapping_add(&d->cg_hi_map, 0x000e4000, 0x1000,
                         cg_rb, cg_rw, NULL, cg_wb, cg_ww, NULL,
+                        NULL, MEM_MAPPING_EXTERNAL, d);
+        /* Experiment (takes priority over the A4000h CG window). */
+        mem_mapping_add(&d->h98_cgram_map, 0x000a4000, 0x4000,
+                        h98_cgram_rb, h98_cgram_rw, NULL, h98_cgram_wb, h98_cgram_ww, NULL,
                         NULL, MEM_MAPPING_EXTERNAL, d);
         static const uint32_t h98_base[4] = { 0x000c0000, 0x000c8000, 0x000d0000, 0x000d8000 };
         for (unsigned i = 0; i < 4; i++) {

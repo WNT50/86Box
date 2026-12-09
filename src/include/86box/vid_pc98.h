@@ -63,6 +63,7 @@ typedef struct pc98_video_t {
     upd7220_t graph_gdc;
 
     uint16_t gvram[PC98_GVRAM_PAGES][PC98_GVRAM_PLANES][PC98_GVRAM_WORDS];
+    /* 16 KiB standard text VRAM (A0000h-A3FFFh). */
     uint16_t tvram[0x2000];
     uint8_t  ext_gvram[0x80000];
 
