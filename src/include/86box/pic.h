@@ -81,6 +81,7 @@ extern int  pic_get_pci_flag(void);
 extern void pic_set_pci_flag(int pci);
 extern void pic_set_pci(void);
 extern void pic_set_vector_override(uint8_t irq, int vector);
+extern void pic_set_power_on_icw2(uint8_t master, uint8_t slave);
 extern void pic_set_line_pinned(int irq, int pinned);
 extern void pic_kbd_latch(int enable);
 extern void pic_mouse_latch(int enable);

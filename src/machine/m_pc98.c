@@ -335,6 +335,9 @@ typedef struct pc98_mb_t {
 
     uint8_t dma_access_ctrl;
     uint8_t dma_ext_ctrl;
+    /* PC-H98 32-bit DMA controller (ORBIT) register file, see orbit_data_out. */
+    uint8_t orbit_index;
+    uint8_t orbit_regs[0x100];
     uint16_t dma_ext_0e00;
     uint16_t dma_ext_0e02;
     uint8_t hole_15m_ctrl;
@@ -1364,7 +1367,11 @@ pc98_ppi_read_cb(void *opaque, unsigned port)
             if (port == 0)
                 return d->dsw2;
             if (port == 1)
-                return (uint8_t) (pc98_rs_modem_bits(d) | ((d->dsw1 & 1) << 3) | pc98_rtc_data_out(&d->rtc));
+                /* The H98S ITF checks 33h bit 4 before its cold-boot flow and
+                 * takes the shutdown-resume path ([0404h]/[0406h]) when the
+                 * bit is clear, so the board must report it set at power-on,
+                 * like the SHUT0 flip-flop the reset stub reads from 35h. */
+                return (uint8_t) (pc98_rs_modem_bits(d) | ((d->dsw1 & 1) << 3) | (d->h98s ? 0x10u : 0u) | pc98_rtc_data_out(&d->rtc));
             /* Port C pin state: the board-level latch, which is what a read of
              * 35h returns on real hardware. */
             if (port == 2)
@@ -1829,6 +1836,9 @@ pc98_pit_reg(uint16_t port)
     if (port >= 0x3fd9u && port <= 0x3fdfu)
         return (port - 0x3fd9u) >> 1;
 
+    if (port >= 0x471u && port <= 0x477u)
+        return (port - 0x471u) >> 1;
+
     return (port - 0x71u) >> 1;
 }
 static uint8_t
@@ -1979,6 +1989,52 @@ dma_page_out(uint16_t port, uint8_t val, void *priv)
         pc98_log("[PC98] DMA port 29h write: %02X (ch %u mode %u)\n", val, val & 3u, (val >> 2) & 3u);
         dma_set_pc98_autoinc((uint8_t) (val & 3u), (uint8_t) ((val >> 2) & 3u));
     }
+}
+
+/* On the PC-H98S the ITF reads the bank address registers back
+ * (hcz8k[0BAA0]: FFh, then 00h through 0021h-0027h).  Other PC-9800s cannot
+ * read them, so the read handler is installed for that model only. */
+static uint8_t
+dma_page_in(uint16_t port, void *priv)
+{
+    unsigned off = (unsigned) (port - 0x21u) >> 1;
+    return (off < 4u) ? (uint8_t) dma[(off + 1u) & 3u].page : 0xffu;
+}
+
+/* PC-H98 32-bit DMA controller (ORBIT, an i82380-style part): 002Bh selects
+ * a register and 002Dh accesses it (UNDOCUMENTED 9801/9821 Vol.2, "32bit
+ * DMAコントローラ").  Only the register file is modelled.  The ITF writes
+ * to and reads back 10h-17h and C0h-C7h (hcz8k[0BABC], [0BAFC]) and polls
+ * without a timeout when a byte does not read back; nothing else here
+ * transfers through channels 4-7. */
+static uint8_t
+orbit_index_in(uint16_t port, void *priv)
+{
+    (void) port;
+    return ((pc98_mb_t *) priv)->orbit_index;
+}
+
+static void
+orbit_index_out(uint16_t port, uint8_t val, void *priv)
+{
+    (void) port;
+    ((pc98_mb_t *) priv)->orbit_index = val;
+}
+
+static uint8_t
+orbit_data_in(uint16_t port, void *priv)
+{
+    const pc98_mb_t *d = (const pc98_mb_t *) priv;
+    (void) port;
+    return d->orbit_regs[d->orbit_index];
+}
+
+static void
+orbit_data_out(uint16_t port, uint8_t val, void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+    (void) port;
+    d->orbit_regs[d->orbit_index] = val;
 }
 
 /* PC-9821 15-16 MB memory hole control, port 043Bh.
@@ -4295,6 +4351,14 @@ pc98_h98s_nvram_default(pc98_mb_t *d)
     d->nvram[4][5] = 0xc0;
     d->nvram[4][7] = 0x01;
 
+    /* Page 1E byte 5 gates the full POST at F800:0BA4 (test al,3): with
+     * bits 1..0 clear the ITF skips the ROM checksum verify and the RAM
+     * test.  The ITF clears this byte again while it runs (the stored page
+     * then reads byte 5 = 00h, byte 6 = 01h), so on a machine whose EEPROM
+     * was never set up the cold-boot POST runs once, from this seed.  Bit 0
+     * selects a POST variant at F800:0BDB and stays clear. */
+    d->nvram[0x1e][5] = 0x02;
+
     d->nvram_page  = 0;
     d->nvram_off   = 0;
     d->nvram_mode  = 0;
@@ -4760,6 +4824,12 @@ pc98_install_io(pc98_mb_t *d)
     }
     for (uint16_t p = 0x21; p <= 0x29; p += 2)
         io_sethandler(p, 1, NULL, NULL, NULL, dma_page_out, NULL, NULL, d);
+    if (d->h98s) {
+        for (uint16_t p = 0x21; p <= 0x27; p += 2)
+            io_sethandler(p, 1, dma_page_in, NULL, NULL, NULL, NULL, NULL, d);
+        io_sethandler(0x2b, 1, orbit_index_in, NULL, NULL, orbit_index_out, NULL, NULL, d);
+        io_sethandler(0x2d, 1, orbit_data_in, NULL, NULL, orbit_data_out, NULL, NULL, d);
+    }
     for (uint16_t p = 0x50; p <= 0x56; p += 2)
         io_sethandler(p, 1, NULL, NULL, NULL, nmi_ff_out, NULL, NULL, d);
 
@@ -4773,6 +4843,17 @@ pc98_install_io(pc98_mb_t *d)
         io_sethandler(p, 1, pit_in, NULL, NULL, pit_out, NULL, NULL, d);
     for (uint16_t p = 0x3fd9; p <= 0x3fdf; p += 2)
         io_sethandler(p, 1, pit_in, NULL, NULL, pit_out, NULL, NULL, d);
+
+    /* The PC-H98S ITF tests a second counter 0 at 0471h, with its mode word
+     * at 0477h (hcz8k[0BA36], [0BA4A]), exactly like the 0071h one, and
+     * polls it without a timeout; it later programmes 0477h as it does
+     * 0077h.  No manual documents what sits there on the real board, so it
+     * is modelled as an image of the same 8253, which is all the firmware
+     * can observe: the BIOS never accesses it again. */
+    if (d->h98s) {
+        for (uint16_t p = 0x471; p <= 0x477; p += 2)
+            io_sethandler(p, 1, pit_in, NULL, NULL, pit_out, NULL, NULL, d);
+    }
 
     io_sethandler(0x90, 1, fdc_in, NULL, NULL, NULL, NULL, NULL, d);
     io_sethandler(0x92, 1, fdc_in, NULL, NULL, fdc_out, NULL, NULL, d);
@@ -5192,7 +5273,11 @@ pc98_mb_init(const device_t *info)
     /* VX factory DIP defaults.  In particular SW2 bit 1 must be 1: a zero
      * selects Terminal Mode and the firmware intentionally avoids the normal
      * local display path.  SW1 bit 0 selects the normal PC-98 24 kHz display.
-     * SW1-3 reads high for a CRT, rather than a plasma display. */
+     * SW1-3 reads high for a CRT, rather than a plasma display.  On the H98S
+     * the ITF reads this bit back through the system PPI (port 33h bit 3):
+     * set branches at F800:081D0 into the full cold-boot chain (EEPROM setup,
+     * ROM checksum, RAM test and boot device probing), clear goes straight to
+     * the boot stages. */
     d->dsw1 = PC98_SW1_1 | PC98_SW1_3;
     d->dsw2 = 0xe3;
     if (((d->model == PC98_MODEL_VX) || (d->model == PC98_MODEL_H98S)) && machine_get_config_int("gdc_clock_fast"))
@@ -5307,6 +5392,15 @@ pc98_mb_init(const device_t *info)
      * the small core patches installed by apply_to_upd7220_code.py. */
     pic_init_pc98();
     dma_init_pc98();
+    if (d->h98s) {
+        /* The PC-H98S ITF verifies the timer interrupt before it programmes
+         * the controllers: it installs its handler at vector 08h and waits
+         * for IRQ0 (hcz8k[0BC19], [0xBC5C]).  pc_reset() runs pic_reset()
+         * after this machine's reset callback, so the power-on base has to
+         * be part of the controller's reset state rather than a write here.
+         * The first ICW1 from the firmware clears it as on the real part. */
+        pic_set_power_on_icw2(0x08u, 0x10u);
+    }
 
     const uint8_t cpu_requires_fast_pit = (is486 || (!is286 && is8086 && cpu_s && (cpu_s->rspeed >= 8000000))) && !cpu_16bitbus;
     d->pit_fast                         = ((pit_mode == -1) && cpu_requires_fast_pit) || (pit_mode == 1);
