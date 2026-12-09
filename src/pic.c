@@ -87,6 +87,11 @@ static int16_t  irq_vector_override[8] = {
    register, so those bits are held set here. */
 static uint16_t pic_pinned_irqs = 0x0000;
 
+/* Vector bases (ICW2) the controllers come up with, vectored in 8086 mode
+   (ICW4 bit 0), before the guest writes an ICW1; a zero pair is the plain
+   uninitialised state. */
+static uint8_t pic_power_on_icw2[2] = { 0x00, 0x00 };
+
 static void (*update_pending)(void);
 
 /* The level sources on each IRQ line as the I/O APIC's input sees it: a
@@ -484,6 +489,19 @@ pic_reset(void)
     /* A line a device has taken over stays out of delivery across a reset. */
     pic.imr  = (uint8_t) pic_pinned_irqs;
     pic2.imr = (uint8_t) (pic_pinned_irqs >> 8);
+    pic.icw2  = pic_power_on_icw2[0];
+    pic2.icw2 = pic_power_on_icw2[1];
+    if (pic_power_on_icw2[0] | pic_power_on_icw2[1]) {
+        pic.icw4  = 0x01u;
+        pic2.icw4 = 0x01u;
+    }
+}
+
+void
+pic_set_power_on_icw2(uint8_t master, uint8_t slave)
+{
+    pic_power_on_icw2[0] = master & 0xf8u;
+    pic_power_on_icw2[1] = slave & 0xf8u;
 }
 
 void
