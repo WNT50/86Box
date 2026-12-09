@@ -313,11 +313,12 @@ arsenic_pixel(ars_t *dev, uint32_t base, uint32_t pos)
         case 4:
             v = mem_readl_phys(base + pos);
 
-            if (dev->fb_cmode == 5)
-                /* RGB8: red sits in the lowest byte. */
-                return 0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
-
-            return 0xff000000 | (v & 0x00ffffff);
+            /* 32 bpp pixels use the same packing as the colour map,
+               0xRRGGBB00, with a zero in the lowest byte: a sample of the
+               desktop background reads 3A6EA500 and the button face
+               D4D0C800.  Decoding the word as 00RRGGBB put the blue
+               channel into green and turned the blue desktop green. */
+            return 0xff000000 | ((v >> 8) & 0x00ffffff);
 
         default:
             v = dev->regs[VW_ARS_REG_COLOR_MAP_START + mem_readb_phys(base + pos)];
