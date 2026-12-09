@@ -34,10 +34,11 @@ extern "C" {
 #define PC98_ROM_PATH_MAX 512
 
 typedef enum pc98_model_t {
-    PC98_MODEL_VX  = 0,
-    PC98_MODEL_BX4 = 1,
-    PC98_MODEL_DA  = 2,
-    PC98_MODEL_AP2 = 3
+    PC98_MODEL_VX   = 0,
+    PC98_MODEL_BX4  = 1,
+    PC98_MODEL_DA   = 2,
+    PC98_MODEL_AP2  = 3,
+    PC98_MODEL_H98S = 4
 } pc98_model_t;
 
 /* The 486 boards (PC-9821Ap2 and PC-9801BX4) share the newer system-board I/O. */
@@ -63,6 +64,11 @@ const uint8_t *pc98_da_cbus_rom(void);
 uint8_t *pc98_bx4_banks_load(void);
 /* All eight banks of the BX4/Xe10 set are present at their exact size. */
 int      pc98_bx4_banks_available(void);
+
+/* PC-H98S: hcz7k_01.bin and hcz8k_01.bin, 128 KiB each, presented as four
+ * 64 KiB banks that port 43Dh selects between.  Returned IPL is heap owned. */
+int      pc98_h98s_rom_available(void);
+uint8_t *pc98_h98s_ipl_load(void);
 
 /* Load VX firmware. Returned IPL is heap owned.
  * Availability and loading use the same exact sizes; partial sets fail closed. */

@@ -695,13 +695,12 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
 
     /* Native PC-98 choices stay bounded even under full override. */
     const int allow_override = !(machine_s->bus_flags & MACHINE_PC98);
-
     /* The VX has only 8 and 10 MHz clocks. The usual bus tolerance would
        also admit the 9.54 MHz V30. */
     if (machine_s->init == machine_pc9801vx_init && ((cpu_s->rspeed != 8000000 && cpu_s->rspeed != 10000000) || cpu_s->multi != 1.0))
         return 0;
 
-    if (machine_s->init == machine_pc9801da_init) {
+    if ((machine_s->init == machine_pc9801da_init) || (machine_s->init == machine_pc9801h98s_init)) {
         const device_t *cfg_device = machine_get_device(machine);
         const int       upgraded   = cfg_device && config_get_int(cfg_device->name, "skip_timer_checks", 0);
 
