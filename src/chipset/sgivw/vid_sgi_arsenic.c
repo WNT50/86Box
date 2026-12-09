@@ -496,6 +496,25 @@ arsenic_blit_frame(ars_t *dev)
     if ((width <= 0) || (width > 2048))
         width = ARS_FB_WIDTH;
 
+    /* In linear mode the DBE fetches whole 512-byte tiles per line, while
+       the driver may draw fewer bytes than that: SGLFB.SYS keeps the line
+       pitch in its mode table (640, 800, 1024, 1280 and 1600 bytes for the
+       eight-bit modes) and converts it with (pitch + 511) / 512 at 0x11390
+       before programming the display, so a 640-byte line occupies two tiles
+       and a 1280-byte line three.  Take the active width from the timing
+       and round the line up the same way, otherwise alternate lines land in
+       the padding. */
+    if ((fb & 0x00000002) != 0) {
+        uint32_t hb = dev->regs[VW_ARS_REG_RETRACE_HBLANK];
+        int      hd = ((int) ((hb >> 12) & 0x0fff) + 7) & ~7;
+        int      hbytes = hd * dev->fb_bpp;
+
+        if ((hd >= 320) && (hd <= 2048) && (hbytes <= 4096)) {
+            dev->fb_stride = (hbytes + 511) & ~511;
+            width          = hd;
+        }
+    }
+
     /* FB_HEIGHT carries the panel height in its upper half. */
     height = (int) ((dev->regs[VW_ARS_REG_FB_HEIGHT] >> 16) & 0xffff);
     if (height <= 0)
