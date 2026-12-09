@@ -35,6 +35,7 @@ add_library(mch OBJECT
     # NEC PC-9801 motherboard support
     m_pc98.c
     m_pc9801.c
+    m_pc98h.c
     m_pc9821.c
     m_tandy1k.c
     m_tandy2k.c

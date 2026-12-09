@@ -78,6 +78,14 @@ pc98_rom_find(const char *const *candidates, char *out, size_t out_len,
 #define PC9821AP2_FLASH_SIZE 0x80000u
 #define PC9821AP2_ITF_PATH   "roms/machines/pc9821ap2/itf.rom"
 #define PC9821AP2_BIOS_PATH  "roms/machines/pc9821ap2/bios.rom"
+
+/* PC-H98S firmware dumps.  The H98S runs its ITF and BIOS from four 64 KiB
+ * banks; these two 128 KiB chip images hold them.  Machine-specific firmware
+ * lives in its own directory; font.rom and the 24256c kanji chips stay in the
+ * shared pc9801 directory the video layer reads. */
+#define PC98_H98S_7K_PATH  "roms/machines/pc9801h98s/hcz7k_01.bin"
+#define PC98_H98S_8K_PATH  "roms/machines/pc9801h98s/hcz8k_01.bin"
+
 /* PC-9801DA: 256 KiB firmware in two 27C010 EPROMs.  HRC02 carries the
  * even byte lane and HRC01 the odd one.  A ready-made 0x30000 IPL, a
  * merged 0x40000 image and split ITF/BIOS files are accepted as well. */
@@ -328,6 +336,61 @@ pc98_ipl_load(void)
     return NULL;
 }
 
+/*
+ * PC-H98S firmware.  hcz8k_01.bin is the ITF (its top 64 KiB holds the reset
+ * entry and the FD80:0000 landings), hcz7k_01.bin is the BIOS plus N88-BASIC.
+ * Four 64 KiB banks: ITF high, ITF low, BIOS high, BIOS low.  Port 43Dh
+ * picks one of them for F0000-FFFFF; the low 32 KiB (bank 0E) is not
+ * modelled.  With 0x10 the reset entry sits at F800:0000 = hcz8k[0x18000]
+ * (jmp F800:0007 -> FD80:0000), and 0x02 reaches the BIOS entry the ITF
+ * hands over to at FD80:0002 = hcz7k[0xD802].
+ */
+int
+pc98_h98s_rom_available(void)
+{
+    return pc98_rom_has_size(PC98_H98S_7K_PATH, 0x20000u) && pc98_rom_has_size(PC98_H98S_8K_PATH, 0x20000u);
+}
+
+uint8_t *
+pc98_h98s_ipl_load(void)
+{
+    uint8_t *ipl;
+    uint8_t *chip;
+
+    if (!pc98_h98s_rom_available())
+        return NULL;
+
+    ipl = (uint8_t *) malloc(PC98_IPL_H98S_REGION_SIZE);
+    if (!ipl)
+        return NULL;
+    memset(ipl, 0xff, PC98_IPL_H98S_REGION_SIZE);
+
+    chip = (uint8_t *) malloc(0x20000u);
+    if (!chip) {
+        free(ipl);
+        return NULL;
+    }
+
+    if (!pc98_rom_read_exact(PC98_H98S_8K_PATH, chip, 0x20000u)) {
+        free(chip);
+        free(ipl);
+        return NULL;
+    }
+    memcpy(ipl + 0u * PC98_IPL_HIGH_SIZE, chip + 0x10000u, PC98_IPL_HIGH_SIZE);
+    memcpy(ipl + 1u * PC98_IPL_HIGH_SIZE, chip + 0x00000u, PC98_IPL_HIGH_SIZE);
+
+    if (!pc98_rom_read_exact(PC98_H98S_7K_PATH, chip, 0x20000u)) {
+        free(chip);
+        free(ipl);
+        return NULL;
+    }
+    memcpy(ipl + 2u * PC98_IPL_HIGH_SIZE, chip + 0x10000u, PC98_IPL_HIGH_SIZE);
+    memcpy(ipl + 3u * PC98_IPL_HIGH_SIZE, chip + 0x00000u, PC98_IPL_HIGH_SIZE);
+
+    free(chip);
+    return ipl;
+}
+
 int
 pc98_ipl_available(void)
 {
@@ -434,6 +497,8 @@ pc98_ipl_available_for_model(pc98_model_t model)
 {
     if (model == PC98_MODEL_VX)
         return pc98_ipl_available();
+    if (model == PC98_MODEL_H98S)
+        return pc98_h98s_rom_available();
     if (model == PC98_MODEL_AP2)
         return pc9821ap2_ipl_available();
     if (model == PC98_MODEL_DA)
@@ -466,6 +531,8 @@ pc98_ipl_load_for_model(pc98_model_t model)
 {
     if (model == PC98_MODEL_VX)
         return pc98_ipl_load();
+    if (model == PC98_MODEL_H98S)
+        return pc98_h98s_ipl_load();
     if (model == PC98_MODEL_AP2)
         return pc9821ap2_ipl_load();
     if (model == PC98_MODEL_DA)

@@ -17,6 +17,12 @@ extern "C" {
 #define PC98_GVRAM_WORDS     0x4000u
 #define PC98_IPL_WINDOW_SIZE 0x18000u
 #define PC98_IPL_REGION_SIZE 0x30000u
+/* PC-H98S: the 96 KiB window is banked in two pieces, 64 KiB at F0000-FFFFF
+ * and 32 KiB at E8000-EFFFF, picked from four 64 KiB halves of the two
+ * 128 KiB chips.  The region holds those four banks. */
+#define PC98_IPL_H98S_REGION_SIZE 0x40000u
+#define PC98_IPL_HIGH_SIZE        0x10000u
+#define PC98_IPL_LOW_SIZE         0x08000u
 /* Backward source compatibility: the visible CPU IPL window is 96 KiB. */
 #define PC98_IPL_ROM_SIZE      PC98_IPL_WINDOW_SIZE
 #define PC98_FONT_DUMP_SIZE    0x46800u
@@ -192,6 +198,7 @@ int pc98_video_text_screen(uint8_t *chars, uint8_t *attrs, int max_cols, int max
 
 #ifdef EMU_DEVICE_H
 extern const device_t pc9801_video_device;
+extern const device_t pc9801h98s_video_device;
 extern const device_t pc9821ap2_video_device;
 extern const device_t pc9801bx4_video_device;
 extern const device_t pc9821xe10_video_device;
