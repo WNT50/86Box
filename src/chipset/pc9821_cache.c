@@ -27,6 +27,11 @@
  *          Ports 063Dh/063Fh (optional 2nd cache board) are left unclaimed so
  *          reads return FFh (no L2 cache board installed).
  *
+ *          The PC-9801H98S ITF reports the same miss latch on bit 0 of the
+ *          undocumented port 9891h and tests the 8 KiB at 1000:0000h, where it
+ *          has relocated itself (H98S ITF BC97h..BDC6h).  043Dh and 043Fh
+ *          belong to vid_pc98.c on that machine.
+ *
  *          The PC-9801BX4 ITF runs the same test on another area: it reads
  *          5800:0000 upward for 8, 16 or 32 KiB (BX4 ITF F800:16CB..1764),
  *          expecting the miss bit on the first dword of each line and never
@@ -50,6 +55,7 @@ typedef struct pc9821_cache_t {
     uint32_t      size;
     uint8_t       lines[PC9821_CACHE_MAX_LINES / 8];
     uint8_t       miss;
+    uint8_t       h98s; /* local 2: status on 9891h */
     mem_mapping_t mon_map;
 } pc9821_cache_t;
 
@@ -88,7 +94,7 @@ static uint8_t
 pc9821_cache_status_in(UNUSED(uint16_t port), void *priv)
 {
     pc9821_cache_t *dev = (pc9821_cache_t *) priv;
-    const uint8_t   ret = dev->miss ? 0x04u : 0x00u;
+    const uint8_t   ret = dev->miss ? (dev->h98s ? 0x01u : 0x04u) : 0x00u;
 
     dev->miss = 0;
     pc9821_cache_set_mon(dev, 1);
@@ -138,14 +144,28 @@ pc9821_cache_init(const device_t *info)
         return NULL;
 
     /* local 0: Ap2 ITF, 8 KiB at 8000h.  local 1: BX4 ITF, up to 32 KiB at
-     * 58000h. */
-    dev->base = info->local ? 0x00058000u : 0x00008000u;
-    dev->size = info->local ? 0x00008000u : 0x00002000u;
+     * 58000h.  local 2: H98S ITF, 8 KiB at 10000h. */
+    dev->h98s = (uint8_t) (info->local == 2);
+    if (dev->h98s) {
+        dev->base = 0x00010000u;
+        dev->size = 0x00008000u;
+    } else if (info->local) {
+        dev->base = 0x00058000u;
+        dev->size = 0x00008000u;
+    } else {
+        dev->base = 0x00008000u;
+        dev->size = 0x00002000u;
+    }
     mem_mapping_add(&dev->mon_map, dev->base, dev->size,
                     pc9821_cache_read_b, NULL, NULL,
                     NULL, NULL, NULL,
                     NULL, MEM_MAPPING_INTERNAL | MEM_MAPPING_CPU_ONLY, dev);
     mem_mapping_disable(&dev->mon_map);
+
+    if (dev->h98s) {
+        io_sethandler(0x9891, 1, pc9821_cache_status_in, NULL, NULL, NULL, NULL, NULL, dev);
+        return dev;
+    }
 
     io_sethandler(0x043d, 1, pc9821_cache_status_in, NULL, NULL,
                   pc9821_cache_bank_watch_out, NULL, NULL, dev);
@@ -173,6 +193,20 @@ const device_t pc9801bx4_cache_device = {
     .internal_name = "pc9801bx4_cache",
     .flags         = 0,
     .local         = 1,
+    .init          = pc9821_cache_init,
+    .close         = pc9821_cache_close,
+    .reset         = pc9821_cache_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+const device_t pc9801h98s_cache_device = {
+    .name          = "NEC PC-9801H98S Cache Controller",
+    .internal_name = "pc9801h98s_cache",
+    .flags         = 0,
+    .local         = 2,
     .init          = pc9821_cache_init,
     .close         = pc9821_cache_close,
     .reset         = pc9821_cache_reset,

@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <86box/86box.h>
 #include <86box/device.h>
+#include <86box/chipset.h>
 #include <86box/m_pc98.h>
 #include <86box/machine.h>
 #include <86box/pc98_rom.h>
@@ -222,6 +223,7 @@ machine_pc9801h98s_init(const machine_t *model)
     if (!video)
         return 0;
     device_add_params(&pc9801h98s_motherboard_device, video);
+    device_add(&pc9801h98s_cache_device);
     if (model->ide_device)
         device_add(model->ide_device);
     if ((sound_card_current[0] == SOUND_INTERNAL) && (machine_get_snd_device(machine) != NULL))
