@@ -23,6 +23,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #define HAVE_STDARG_H
 #include <86box/86box.h>
 #include <86box/timer.h>
@@ -105,15 +106,40 @@ mind_unbcd(uint8_t val)
 static void
 mind_mcu_reset(void)
 {
+    time_t     now;
+    struct tm *tm;
+    int        yr;
+    int        i;
+
     memset(&mind_sys, 0x00, sizeof(mind_sys));
     memset(&mind_snd, 0x00, sizeof(mind_snd));
 
     mind_sys.regs[0x00] = 0xbf; /* POST control byte */
     mind_sys.regs[0x01] = 0x7b; /* configuration byte */
     mind_sys.regs[0x81] = 0x01;
-    mind_sys.regs[0x82] = 0x07; /* machine state block */
 
-    for (int i = 0x83; i <= 0x8b; i++)
+    /* The clock block starts on the host's time.  The BIOS overwrites it
+       with 1980-01-01 00:00:00 on every POST (the real board has no
+       battery), so this only shows through when that does not happen;
+       the year stays inside 1980-1999 either way, the range the BIOS's
+       own defaults and MS-DOS 2.11 accept. */
+    now = time(NULL);
+    tm  = localtime(&now);
+    yr  = tm->tm_year + 1900;
+    if (yr < 1980)
+        yr = 1980;
+    else if (yr > 1999)
+        yr = 1980 + ((yr - 1980) % 20);
+
+    mind_sys.regs[0x82] = mind_bcd((uint8_t) tm->tm_sec);
+    mind_sys.regs[0x83] = mind_bcd((uint8_t) tm->tm_min);
+    mind_sys.regs[0x84] = mind_bcd((uint8_t) tm->tm_hour);
+    mind_sys.regs[0x85] = 0x01; /* read and written by the BIOS, meaning unconfirmed */
+    mind_sys.regs[0x86] = mind_bcd((uint8_t) tm->tm_mday);
+    mind_sys.regs[0x87] = mind_bcd((uint8_t) (tm->tm_mon + 1));
+    mind_sys.regs[0x88] = mind_bcd((uint8_t) (yr - 1900));
+
+    for (i = 0x89; i <= 0x8b; i++)
         mind_sys.regs[i] = 0x01;
 
     /* Register 9Dh is the stored configuration: bit 5 says one exists, bit 6
@@ -125,15 +151,23 @@ mind_mcu_reset(void)
     mind_sys_sts = 0x00;
 }
 
-/* The clock lives in the controller's register file; the BIOS reads seconds,
-   minutes and hours as BCD. */
+/* The clock lives in the controller's register file, all of it as BCD:
+   82h/83h/84h are the seconds, minutes and hours and 86h/87h/88h the day,
+   month and year.  The BIOS reads the first three at F800:1322 and the
+   CLOCK$ driver packs them as seconds/minutes/hours for MS-DOS, and its
+   set path writes the date as 86h=day, 87h=month, 88h=year.  The firmware
+   counts the same fields at internal RAM 03h/04h/05h. */
 static void
 mind_rtc_tick(void *priv)
 {
+    static const uint8_t mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     uint8_t *r = mind_sys.regs;
-    int      sec = mind_unbcd(r[0x84]);
+    int      sec = mind_unbcd(r[0x82]);
     int      min = mind_unbcd(r[0x83]);
-    int      hr  = mind_unbcd(r[0x82]);
+    int      hr  = mind_unbcd(r[0x84]);
+    int      day = mind_unbcd(r[0x86]);
+    int      mon = mind_unbcd(r[0x87]);
+    int      yr  = 1900 + mind_unbcd(r[0x88]);
 
     if (++sec >= 60) {
         sec = 0;
@@ -141,14 +175,35 @@ mind_rtc_tick(void *priv)
         if (++min >= 60) {
             min = 0;
 
-            if (++hr >= 24)
+            if (++hr >= 24) {
+                int len;
+
                 hr = 0;
+
+                len = mdays[(mon >= 1 && mon <= 12) ? (mon - 1) : 0];
+                if ((mon == 2) && ((yr % 4) == 0))
+                    len = 29;
+
+                if (++day > len) {
+                    day = 1;
+
+                    if (++mon > 12) {
+                        mon = 1;
+
+                        if (++yr > 1999)
+                            yr = 1980; /* the BIOS only accepts 1980-1999 */
+                    }
+                }
+            }
         }
     }
 
-    r[0x82] = mind_bcd((uint8_t) hr);
+    r[0x82] = mind_bcd((uint8_t) sec);
     r[0x83] = mind_bcd((uint8_t) min);
-    r[0x84] = mind_bcd((uint8_t) sec);
+    r[0x84] = mind_bcd((uint8_t) hr);
+    r[0x86] = mind_bcd((uint8_t) day);
+    r[0x87] = mind_bcd((uint8_t) mon);
+    r[0x88] = mind_bcd((uint8_t) (yr - 1900));
 
     timer_set_delay_u64(&mind_rtc_timer, (uint64_t) TIMER_USEC * 1000000u);
 }
