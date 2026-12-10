@@ -2926,7 +2926,11 @@ pc98_init(const device_t *info)
         io_sethandler(0x04a0, 0x10, pc98_inb, pc98_inw, NULL, pc98_outb, pc98_outw, NULL, d);
 
         io_sethandler(0x043d, 1, NULL, NULL, NULL, ipl_bank_out, NULL, NULL, d);
-        if (d->core.model == PC98_MODEL_DA)
+        /* The H98S ITF detects EMS by writing AA55h at B0000h with 43Dh's
+         * neighbour 043Fh at 22h and reading it back at 20h (hcz8k[0B823]);
+         * it reports EMS ERROR when the byte survives.  043Fh bit 1 swaps
+         * the B0000h page frame between VRAM and EMS (io_mem). */
+        if ((d->core.model == PC98_MODEL_DA) || d->ipl_h98s)
             io_sethandler(0x043f, 1, NULL, NULL, NULL, pc98_ems_bank_out, NULL, NULL, d);
         else if (PC98_MODEL_IS_486(d->core.model))
             io_sethandler(0x043f, 1, NULL, NULL, NULL, pc98_flash_bank_out, NULL, NULL, d);
