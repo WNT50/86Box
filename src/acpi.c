@@ -1324,6 +1324,64 @@ acpi_reg_read_sis_5595(int size, uint16_t addr, void *priv)
     return ret;
 }
 
+/* The Visual Workstations route the actual power cut through the SMC, which
+   watches bit 0 of port 0xFB5: set means it may drop the rails when
+   PM1_CNT.SLP_EN goes high, clear means it must not.  The firmware uses that
+   to choose between turning the machine off and leaving it hung with the
+   front LED blinking.  Model the latch (its other bits read back as 1). */
+/* On the Visual Workstations the front panel key is wired to the SMC, which
+   cuts the power itself; the firmware never sees it as an ACPI event (and
+   its own handler only asks the user to keep holding the button). */
+/* Port 0xFB5 bit 0 is the SMC's mode bit: set means it cuts the power as
+   soon as SLP_EN goes high, clear means it first watches the button. */
+static uint8_t sgi_pwr_latch = 0x00;
+
+/* Without the SMC permission the firmware asks the user to keep holding the
+   button, so a press only cuts the power after a hold long enough for the
+   SMC to act on it. */
+static pc_timer_t sgi_hold_timer;
+
+static void
+sgi_power_button_hold(void *priv)
+{
+    plat_power_off();
+}
+
+static void
+sgi_power_button(UNUSED(void *priv))
+{
+    if (sgi_pwr_latch & 0x01)
+        plat_power_off();
+    else
+        timer_on_auto(&sgi_hold_timer, ACPI_PWRBTN_OVERRIDE_MS);
+}
+
+static uint8_t
+sgi_pwr_latch_read(UNUSED(uint16_t addr), UNUSED(void *priv))
+{
+    return sgi_pwr_latch;
+}
+
+static void
+sgi_pwr_latch_write(uint16_t addr, uint8_t val, UNUSED(void *priv))
+{
+    sgi_pwr_latch = val;
+    pclog("SGI PWR %04X = %02X\n", addr, val);
+}
+
+/* The Visual Workstations' firmware writes SLP_EN with SLP_TYP 000b when it
+   decides that the machine must stop: on a failed NVR boot check (0x4D3D)
+   and on a power button event (0x111719B).  Its FADT carries no DSDT, so
+   nothing on the platform defines that value as S5, and a real machine
+   stays powered with the front LED blinking the error code.  Do not treat
+   the write as a soft off. */
+static int
+acpi_sgivw_slp_typ_no_soft_off(void)
+{
+    return (machines[machine].init == machine_at_sgivw320_init) ||
+           (machines[machine].init == machine_at_sgivw540_init);
+}
+
 static void
 acpi_reg_write_common_regs(UNUSED(int size), uint16_t addr, uint8_t val, void *priv)
 {
@@ -1365,9 +1423,21 @@ acpi_reg_write_common_regs(UNUSED(int size), uint16_t addr, uint8_t val, void *p
                 acpi_log("ACPI suspend type %d flags %02X\n", (val >> 2) & 7, sus_typ);
 
                 if (sus_typ & SUS_POWER_OFF) {
-                    /* Soft power off. */
-                    plat_power_off();
-                    return;
+                    if (acpi_sgivw_slp_typ_no_soft_off() && !((val >> 2) & 7)) {
+                        /* SGI's firmware writes SLP_EN with SLP_TYP 000b when
+                           it stops the machine; its FADT has no DSDT, so no
+                           _S5 object defines that value as S5.  The cut is up
+                           to the SMC, which only does it when the firmware has
+                           allowed it through port 0xFB5. */
+                        if (sgi_pwr_latch & 0x01) {
+                            plat_power_off();
+                            return;
+                        }
+                    } else {
+                        /* Soft power off. */
+                        plat_power_off();
+                        return;
+                    }
                 }
 
                 if (sus_typ & SUS_SUSPEND) {
@@ -3618,7 +3688,14 @@ acpi_init(const device_t *info)
     dev->power_on = 1;
     acpi_active   = dev;
 
-    machine_set_power_button(POWER_BUTTON_ACPI, acpi_power_button, NULL);
+    if ((machines[machine].init == machine_at_sgivw320_init) ||
+        (machines[machine].init == machine_at_sgivw540_init)) {
+        machine_set_power_button(POWER_BUTTON_ACPI, sgi_power_button, NULL);
+        timer_add(&sgi_hold_timer, sgi_power_button_hold, NULL, 0);
+        io_sethandler(0x0fb4, 0x0004, sgi_pwr_latch_read, NULL, NULL,
+                      sgi_pwr_latch_write, NULL, NULL, NULL);
+    } else
+        machine_set_power_button(POWER_BUTTON_ACPI, acpi_power_button, NULL);
 
     return dev;
 }
