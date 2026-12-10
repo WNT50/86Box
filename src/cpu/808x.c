@@ -1430,9 +1430,15 @@ check_interrupts(int nec_hlt)
             wait_cycs(3, 0);
             /* The on-chip controller vectors internally, so it hands over the
                type itself and the 8259 runs no acknowledge cycle for it. */
-            if (icu)
+            if (icu) {
                 temp = i8018x_pcb_icu_int_type();
-            else if (!cascade)
+                /* The controller had handed out nothing: a short input pulse
+                   ended before the acknowledge, and the 80186 claims no
+                   vector of its own for it.  Type 0 is not a source, so
+                   delivering it would raise a bogus divide error. */
+                if (temp == 0)
+                    return;
+            } else if (!cascade)
                 temp = pic_irq_ack_instance(pic.int_pending ? &pic : &pic2);
             else /* ACK to PIC */
                 temp = pic_irq_ack();
