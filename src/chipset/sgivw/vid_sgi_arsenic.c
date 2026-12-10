@@ -439,8 +439,12 @@ arsenic_blit_frame(ars_t *dev)
     /* The WID table says how the pixels are packed. */
     dev->fb_cmode = (int) ((dev->regs[VW_ARS_REG_MODE_REGS_START] >> 2) & 0x07);
 
-    /* A line is a whole number of 512-byte tiles. */
-    dev->fb_stride = tiles * 512;
+    /* FRM_SIZE_TILE holds the line pitch as whole 512-byte tiles in bits
+       12..5 plus the leftover in 32-byte units in bits 4..0: SGLFB.SYS
+       divides the mode table's pitch by 0x200, shifts the quotient into
+       bits 5..12 and ors in the remainder divided by 0x20 (0x24 for a
+       640-byte line, 0x40 for 1024). */
+    dev->fb_stride = (tiles * 512) + (int) (tile & 0x1f) * 32;
 
     /* In linear mode the DBE walks the frame buffer by the active line
        width taken from the video timing: FRM_WIDTH_TILE only says how far
@@ -496,25 +500,6 @@ arsenic_blit_frame(ars_t *dev)
     width = dev->fb_stride / dev->fb_bpp;
     if ((width <= 0) || (width > 2048))
         width = ARS_FB_WIDTH;
-
-    /* In linear mode the DBE fetches whole 512-byte tiles per line, while
-       the driver may draw fewer bytes than that: SGLFB.SYS keeps the line
-       pitch in its mode table (640, 800, 1024, 1280 and 1600 bytes for the
-       eight-bit modes) and converts it with (pitch + 511) / 512 at 0x11390
-       before programming the display, so a 640-byte line occupies two tiles
-       and a 1280-byte line three.  Take the active width from the timing
-       and round the line up the same way, otherwise alternate lines land in
-       the padding. */
-    if ((fb & 0x00000002) != 0) {
-        uint32_t hb = dev->regs[VW_ARS_REG_RETRACE_HBLANK];
-        int      hd = ((int) ((hb >> 12) & 0x0fff) + 7) & ~7;
-        int      hbytes = hd * dev->fb_bpp;
-
-        if ((hd >= 320) && (hd <= 2048) && (hbytes <= 4096)) {
-            dev->fb_stride = (hbytes + 511) & ~511;
-            width          = hd;
-        }
-    }
 
     /* FB_HEIGHT carries the panel height in its upper half. */
     height = (int) ((dev->regs[VW_ARS_REG_FB_HEIGHT] >> 16) & 0xffff);
