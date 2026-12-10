@@ -1374,8 +1374,11 @@ pc98_ppi_read_cb(void *opaque, unsigned port)
                  * the ITF reads bit 4 at F800:01BD: clear resumes through the
                  * saved [0404h]/[0406h] stack, set starts a cold boot.  It must
                  * therefore follow port C bit 7: set at power-on, clear after the
-                 * firmware drops SHUT0 and resets the CPU through F0h. */
-                return (uint8_t) (pc98_rs_modem_bits(d) | (d->h98s ? 0u : ((d->dsw1 & 1) << 3)) |
+                 * firmware drops SHUT0 and resets the CPU through F0h.
+                 * The H98S keeps bit 3 as CRTT, the SW1-1 resolution switch: the
+                 * BIOS reads it when it programs the text GDC and picks 16- or
+                 * 20-line rows when it is set, 8- or 10-line rows when clear. */
+                return (uint8_t) (pc98_rs_modem_bits(d) | ((d->dsw1 & 1) << 3) |
                                   (d->h98s ? ((d->sys_port_c & PC98_SYS_C_SHUT0) >> 3) : 0u) |
                                   pc98_rtc_data_out(&d->rtc));
             /* Port C pin state: the board-level latch, which is what a read of
