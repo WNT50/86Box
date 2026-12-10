@@ -511,13 +511,7 @@ arsenic_blit_frame(ars_t *dev)
         int      hbytes = hd * dev->fb_bpp;
 
         if ((hd >= 320) && (hd <= 2048) && (hbytes <= 4096)) {
-            /* The frame buffer is linear here, so a line is exactly as wide
-               as the active display: the tile count in FB_PARAMS only says
-               how far the line is rounded up.  Rounding the pitch to a whole
-               tile (640 -> 1024 for the 640x480 boot video mode) shears every
-               line by the padding, which is what made the Windows 2000 boot
-               splash come out as repeated horizontal bands. */
-            dev->fb_stride = hbytes;
+            dev->fb_stride = (hbytes + 511) & ~511;
             width          = hd;
         }
     }
