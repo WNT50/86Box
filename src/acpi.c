@@ -1356,6 +1356,17 @@ sgi_power_button(UNUSED(void *priv))
         timer_on_auto(&sgi_hold_timer, ACPI_PWRBTN_OVERRIDE_MS);
 }
 
+/* Port 0xFB1 bit 7 tells the firmware whether the password has to be
+   enforced: the POST path ORs it into the flag that makes the password
+   check run at all (0x1100086), and the check itself returns early when
+   that flag is clear (0x111A9F3).  The bypass jumper is not fitted, so
+   the bit reads as 1 like the rest of the port. */
+static uint8_t
+sgi_pwr_status_read(UNUSED(uint16_t addr), UNUSED(void *priv))
+{
+    return 0xff;
+}
+
 static uint8_t
 sgi_pwr_latch_read(UNUSED(uint16_t addr), UNUSED(void *priv))
 {
@@ -3692,6 +3703,8 @@ acpi_init(const device_t *info)
         (machines[machine].init == machine_at_sgivw540_init)) {
         machine_set_power_button(POWER_BUTTON_ACPI, sgi_power_button, NULL);
         timer_add(&sgi_hold_timer, sgi_power_button_hold, NULL, 0);
+        io_sethandler(0x0fb1, 0x0001, sgi_pwr_status_read, NULL, NULL,
+                      NULL, NULL, NULL, NULL);
         io_sethandler(0x0fb4, 0x0004, sgi_pwr_latch_read, NULL, NULL,
                       sgi_pwr_latch_write, NULL, NULL, NULL);
     } else
