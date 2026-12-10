@@ -4383,11 +4383,11 @@ pc98_memsw_ctrl_out(uint16_t port, uint8_t val, void *priv)
 static void
 pc98_h98s_nvram_default(pc98_mb_t *d)
 {
-    /* A blank EEPROM reads FFh.  The ITF recognises it (it prints PASSWORD
-     * DESTROYED and builds its own contents), whereas bytes seeded here are
-     * validated instead: the page 8..Fh dual-lane sum check reports ROM SUM
-     * ERROR and page 1Fh byte 1Ch bit 0 BUM ERROR for them. */
-    memset(d->nvram, 0xff, sizeof(d->nvram));
+    /* An erased EEPROM reads FFh, but the ITF then fails its password check,
+     * prints PASSWORD DESTROYED and halts for good, with the display still
+     * blanked.  Zeros are accepted as a valid configuration: the ITF passes
+     * the check and the machine boots. */
+    memset(d->nvram, 0x00, sizeof(d->nvram));
 
     d->nvram_page  = 0;
     d->nvram_off   = 0;
