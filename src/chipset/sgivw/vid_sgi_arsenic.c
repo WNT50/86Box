@@ -415,6 +415,7 @@ arsenic_blit_frame(ars_t *dev)
     int       tiles;
     int       depth;
     int       width  = ARS_FB_WIDTH;
+    int       have_width = 0;
     int       height;
     int       size_h = 0;
 
@@ -460,6 +461,10 @@ arsenic_blit_frame(ars_t *dev)
             dev->fb_stride = (hbytes + 511) & ~511;
             if (((tile & 0x1f) == 0) && (hbytes < (tiles * 512)))
                 dev->fb_stride = hbytes;
+
+            /* The pitch is padded to whole tiles; the visible width is not. */
+            width      = hd;
+            have_width = 1;
         }
     }
     /* 0x10010 carries the active display size as width << 12 | height.  It is
@@ -482,17 +487,22 @@ arsenic_blit_frame(ars_t *dev)
             sbytes = sw * dev->fb_bpp;
             if ((sbytes > 0) && (sbytes <= dev->fb_stride) &&
                 ((dev->fb_stride - sbytes) < 512)) {
-                dev->fb_stride = sbytes;
-                size_h         = sh;
+                size_h = sh;
+                if (!have_width) {
+                    width      = sw;
+                    have_width = 1;
+                }
             }
         }
     }
     if (dev->fb_stride <= 0)
         dev->fb_stride = ARS_FB_WIDTH * dev->fb_bpp;
 
-    width = dev->fb_stride / dev->fb_bpp;
-    if ((width <= 0) || (width > 2048))
-        width = ARS_FB_WIDTH;
+    if (!have_width) {
+        width = dev->fb_stride / dev->fb_bpp;
+        if ((width <= 0) || (width > 2048))
+            width = ARS_FB_WIDTH;
+    }
 
     /* FB_HEIGHT carries the panel height in its upper half. */
     height = (int) ((dev->regs[VW_ARS_REG_FB_HEIGHT] >> 16) & 0xffff);
