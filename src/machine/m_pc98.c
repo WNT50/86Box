@@ -403,6 +403,8 @@ typedef struct pc98_mb_t {
     uint8_t    dsw3;
     uint8_t    floppy_startup_density;
     mem_mapping_t da_ram_hole;  /* 80000h-9FFFFh when 861Eh bit5=0 */
+    mem_mapping_t h98s_e0000_map; /* PC-H98S RAM at E0000h-EFFFFh */
+    uint8_t       h98s_e0000_ram[0x10000];
     uint8_t    nmi_ff;
     uint8_t    rtc_ctrl;
     uint8_t    rtc_ext_mode; /* 0022h: uPD4993 extended-mode switch (bit 4) */
@@ -3523,6 +3525,58 @@ pc98_da_ram_hole_write_l(uint32_t addr, uint32_t val, void *priv)
     (void) priv;
 }
 
+/* PC-H98S RAM at E0000h-EFFFFh.  86Box models the PC-98 A0000h-FFFFFh aperture
+ * as a hole, but the H98S ITF runs its RAM patterns over three 64 KiB blocks
+ * there, A0000h, C0000h and E0000h (hcz8k[0B139]), and reports MEMORY ERROR at
+ * E0000h when nothing holds the data.  The other two blocks are backed by the
+ * video memory; this one has its own store. */
+static uint8_t
+pc98_h98s_e0000_read_b(uint32_t addr, void *priv)
+{
+    return ((pc98_mb_t *) priv)->h98s_e0000_ram[addr & 0xffffu];
+}
+
+static uint16_t
+pc98_h98s_e0000_read_w(uint32_t addr, void *priv)
+{
+    const uint8_t *m = ((const pc98_mb_t *) priv)->h98s_e0000_ram;
+    const uint32_t o = addr & 0xffffu;
+    return (uint16_t) (m[o] | (m[(o + 1u) & 0xffffu] << 8));
+}
+
+static uint32_t
+pc98_h98s_e0000_read_l(uint32_t addr, void *priv)
+{
+    const uint8_t *m = ((const pc98_mb_t *) priv)->h98s_e0000_ram;
+    uint32_t       v = 0u;
+    for (unsigned i = 0u; i < 4u; i++)
+        v |= (uint32_t) m[(addr + i) & 0xffffu] << (8u * i);
+    return v;
+}
+
+static void
+pc98_h98s_e0000_write_b(uint32_t addr, uint8_t val, void *priv)
+{
+    ((pc98_mb_t *) priv)->h98s_e0000_ram[addr & 0xffffu] = val;
+}
+
+static void
+pc98_h98s_e0000_write_w(uint32_t addr, uint16_t val, void *priv)
+{
+    uint8_t *m = ((pc98_mb_t *) priv)->h98s_e0000_ram;
+    const uint32_t o = addr & 0xffffu;
+    m[o]                   = (uint8_t) val;
+    m[(o + 1u) & 0xffffu] = (uint8_t) (val >> 8);
+}
+
+static void
+pc98_h98s_e0000_write_l(uint32_t addr, uint32_t val, void *priv)
+{
+    uint8_t *m = ((pc98_mb_t *) priv)->h98s_e0000_ram;
+    for (unsigned i = 0u; i < 4u; i++)
+        m[(addr + i) & 0xffffu] = (uint8_t) (val >> (8u * i));
+}
+
 static void
 pc98_da_ram_hole_update(pc98_mb_t *d)
 {
@@ -5313,6 +5367,12 @@ pc98_mb_init(const device_t *info)
                         NULL, MEM_MAPPING_INTERNAL, d);
         pc98_da_ram_hole_update(d);
 
+    }
+    if (d->h98s) {
+        mem_mapping_add(&d->h98s_e0000_map, 0xe0000u, 0x10000u,
+                        pc98_h98s_e0000_read_b, pc98_h98s_e0000_read_w, pc98_h98s_e0000_read_l,
+                        pc98_h98s_e0000_write_b, pc98_h98s_e0000_write_w, pc98_h98s_e0000_write_l,
+                        NULL, MEM_MAPPING_EXTERNAL, d);
     }
     /* The H98S ships with 2HD drives and wires SW3-1/SW3-2 to the fixed 1MB
      * FDC interface.  Its ITF talks to 90h/92h/94h directly from the first
