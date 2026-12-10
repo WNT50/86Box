@@ -1373,7 +1373,7 @@ pc98_ppi_read_cb(void *opaque, unsigned port)
                  * saved [0404h]/[0406h] stack, set starts a cold boot.  It must
                  * therefore follow port C bit 7: set at power-on, clear after the
                  * firmware drops SHUT0 and resets the CPU through F0h. */
-                return (uint8_t) (pc98_rs_modem_bits(d) | ((d->dsw1 & 1) << 3) |
+                return (uint8_t) (pc98_rs_modem_bits(d) | (d->h98s ? 0u : ((d->dsw1 & 1) << 3)) |
                                   (d->h98s ? ((d->sys_port_c & PC98_SYS_C_SHUT0) >> 3) : 0u) |
                                   pc98_rtc_data_out(&d->rtc));
             /* Port C pin state: the board-level latch, which is what a read of
@@ -4329,39 +4329,11 @@ pc98_memsw_ctrl_out(uint16_t port, uint8_t val, void *priv)
 static void
 pc98_h98s_nvram_default(pc98_mb_t *d)
 {
-    memset(d->nvram, 0, sizeof(d->nvram));
-
-    /* Page 8: mini-floppy interface, reported present when the status word
-     * at offset 38h has bit 14 clear. */
-    d->nvram[8][0]     = 0x38;
-    d->nvram[8][1]     = 0xa3;
-    d->nvram[8][2]     = 0x09;
-    d->nvram[8][3]     = 0x80;
-    d->nvram[8][0x38]  = 0x00;
-    d->nvram[8][0x39]  = 0x00;
-
-    /* Page 10h: SCSI interface, reported present when that bit is set. */
-    d->nvram[0x10][0]    = 0x38;
-    d->nvram[0x10][1]    = 0xa3;
-    d->nvram[0x10][2]    = 0x55;
-    d->nvram[0x10][3]    = 0x80;
-    d->nvram[0x10][0x38] = 0x00;
-    d->nvram[0x10][0x39] = 0x40;
-
-    /* Page 4: boot setup.  The ITF reads eight bytes from it and uses
-     * bit 0 of byte 7 to choose the extended path, then byte 5 as the boot
-     * device code (bits 7..5 must equal 110).  Seed it so the ITF takes that
-     * path instead of falling back to the A3FE2 memory-switch window. */
-    d->nvram[4][5] = 0xc0;
-    d->nvram[4][7] = 0x01;
-
-    /* Page 1E byte 5 gates the full POST at F800:0BA4 (test al,3): with
-     * bits 1..0 clear the ITF skips the ROM checksum verify and the RAM
-     * test.  The ITF clears this byte again while it runs (the stored page
-     * then reads byte 5 = 00h, byte 6 = 01h), so on a machine whose EEPROM
-     * was never set up the cold-boot POST runs once, from this seed.  Bit 0
-     * selects a POST variant at F800:0BDB and stays clear. */
-    d->nvram[0x1e][5] = 0x02;
+    /* A blank EEPROM reads FFh.  The ITF recognises it (it prints PASSWORD
+     * DESTROYED and builds its own contents), whereas bytes seeded here are
+     * validated instead: the page 8..Fh dual-lane sum check reports ROM SUM
+     * ERROR and page 1Fh byte 1Ch bit 0 BUM ERROR for them. */
+    memset(d->nvram, 0xff, sizeof(d->nvram));
 
     d->nvram_page  = 0;
     d->nvram_off   = 0;
@@ -5108,7 +5080,7 @@ pc98_mb_reset(void *priv)
      * instead of the CG RAM, so HELP never reaches the setup menu, and the
      * memory switches are read from the hi-res text RAM.  The ITF has set
      * MSK again before the first DMA transfer. */
-    d->dma_access_ctrl = (d->model == PC98_MODEL_BX4) ? 0x00 : 0x04;
+    d->dma_access_ctrl = ((d->model == PC98_MODEL_BX4) || d->h98s) ? 0x00 : 0x04;
     dma_set_mask(d->dma_access_ctrl ? 0x000fffffu : 0xffffffffu);
     if (PC98_MODEL_IS_486(d->model)) {
         d->hole_15m_ctrl = 0x00;
