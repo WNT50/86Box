@@ -35,6 +35,7 @@
 #include <86box/keyboard.h>
 #include <86box/mem.h>
 #include <86box/machine.h>
+#include <86box/nvr.h>
 #include <86box/rom.h>
 #include <86box/plat_unused.h>
 
@@ -156,9 +157,57 @@ mind_mcu_reset(void)
    month and year.  The BIOS reads the first three at F800:1322 and the
    CLOCK$ driver packs them as seconds/minutes/hours for MS-DOS, and its
    set path writes the date as 86h=day, 87h=month, 88h=year.  The firmware
-   counts the same fields at internal RAM 03h/04h/05h. */
+   counts the same fields at internal RAM 03h/04h/05h.
+
+   The register file is CMOS on the real board: it keeps the clock and the
+   stored configuration for as long as the machine has power.  It is saved
+   to the machine's NVR file with the host time it was taken at, so a
+   restart picks the clock up where it was left, the way it does across a
+   soft power cycle. */
+
+/* Battery-backed state: magic, the host time of the snapshot, then the
+   controller's 256-byte register file. */
+#define MIND_NVR_MAGIC  "MND1"
+#define MIND_NVR_REGOFF 12
+#define MIND_NVR_SIZE   (MIND_NVR_REGOFF + 256)
+
+static nvr_t mind_nvr;
+
 static void
-mind_rtc_tick(void *priv)
+mind_nvr_put_i64(uint8_t *p, int64_t val)
+{
+    for (int i = 0; i < 8; i++)
+        p[i] = (uint8_t) (val >> (i << 3));
+}
+
+static int64_t
+mind_nvr_get_i64(const uint8_t *p)
+{
+    int64_t val = 0;
+
+    for (int i = 7; i >= 0; i--)
+        val = (val << 8) | p[i];
+
+    return val;
+}
+
+/* Copy the register file into the NVR area and mark it dirty; the main
+   loop writes it out within a couple of seconds and on exit. */
+static void
+mind_nvr_snapshot(void)
+{
+    memcpy(&mind_nvr.regs[MIND_NVR_REGOFF], mind_sys.regs, sizeof(mind_sys.regs));
+    memcpy(mind_nvr.regs, MIND_NVR_MAGIC, 4);
+    mind_nvr_put_i64(&mind_nvr.regs[4], (int64_t) time(NULL));
+
+    nvr_dosave = 1;
+}
+
+/* Move the clock forward by one second, carrying through the calendar.
+   The year wraps inside 1980-1999, the range the BIOS's own defaults and
+   MS-DOS 2.11 accept. */
+static void
+mind_clock_advance(int seconds)
 {
     static const uint8_t mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     uint8_t *r = mind_sys.regs;
@@ -169,33 +218,38 @@ mind_rtc_tick(void *priv)
     int      mon = mind_unbcd(r[0x87]);
     int      yr  = 1900 + mind_unbcd(r[0x88]);
 
-    if (++sec >= 60) {
+    while (seconds-- > 0) {
+        if (++sec < 60)
+            continue;
+
         sec = 0;
 
-        if (++min >= 60) {
-            min = 0;
+        if (++min < 60)
+            continue;
 
-            if (++hr >= 24) {
-                int len;
+        min = 0;
 
-                hr = 0;
+        if (++hr < 24)
+            continue;
 
-                len = mdays[(mon >= 1 && mon <= 12) ? (mon - 1) : 0];
-                if ((mon == 2) && ((yr % 4) == 0))
-                    len = 29;
+        hr = 0;
 
-                if (++day > len) {
-                    day = 1;
+        int len = mdays[(mon >= 1 && mon <= 12) ? (mon - 1) : 0];
+        if ((mon == 2) && ((yr % 4) == 0))
+            len = 29;
 
-                    if (++mon > 12) {
-                        mon = 1;
+        if (++day <= len)
+            continue;
 
-                        if (++yr > 1999)
-                            yr = 1980; /* the BIOS only accepts 1980-1999 */
-                    }
-                }
-            }
-        }
+        day = 1;
+
+        if (++mon <= 12)
+            continue;
+
+        mon = 1;
+
+        if (++yr > 1999)
+            yr = 1980;
     }
 
     r[0x82] = mind_bcd((uint8_t) sec);
@@ -204,8 +258,46 @@ mind_rtc_tick(void *priv)
     r[0x86] = mind_bcd((uint8_t) day);
     r[0x87] = mind_bcd((uint8_t) mon);
     r[0x88] = mind_bcd((uint8_t) (yr - 1900));
+}
+
+static void
+mind_rtc_tick(void *priv)
+{
+    mind_clock_advance(1);
+    mind_nvr_snapshot();
 
     timer_set_delay_u64(&mind_rtc_timer, (uint64_t) TIMER_USEC * 1000000u);
+}
+
+/* The NVR file was saved without power ever being removed: put the whole
+   register file back and run the clock forward over the time the machine
+   was off, like the CMOS keeping count.  Beyond a year of darkness the
+   count is clipped; the calendar only cycles within 1980-1999 anyway. */
+static void
+mind_nvr_start(nvr_t *nvr)
+{
+    time_t elapsed;
+
+    if (memcmp(nvr->regs, MIND_NVR_MAGIC, 4) != 0)
+        return;
+
+    elapsed = (time_t) (time(NULL) - (time_t) mind_nvr_get_i64(&nvr->regs[4]));
+    if (elapsed < 0)
+        elapsed = 0;
+    if (elapsed > (366 * 86400))
+        elapsed = 366 * 86400;
+
+    memcpy(mind_sys.regs, &nvr->regs[MIND_NVR_REGOFF], sizeof(mind_sys.regs));
+    if (elapsed > 0)
+        mind_clock_advance((int) elapsed);
+
+    mind_nvr_snapshot();
+}
+
+static void
+mind_nvr_reset(nvr_t *nvr)
+{
+    memset(nvr->regs, 0x00, nvr->size);
 }
 
 /* The keyboard's own 8749 is bypassed: the host keyboard's bytes are dropped
@@ -320,6 +412,10 @@ mind_sys_data_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
         mind_sys.regs[0x01] = (uint8_t) ((val & ~0x40) | 0x40);
     else
         mind_sys.regs[mind_sys.idx] = val;
+
+    /* A set to the clock block goes out to the saved state right away. */
+    if ((mind_sys.idx >= 0x82) && (mind_sys.idx <= 0x88))
+        mind_nvr_snapshot();
 }
 
 static uint16_t
@@ -630,6 +726,15 @@ machine_mindset_init(const machine_t *model)
     /* Both controllers talk through an index port and a data port; the BIOS
        polls the status byte before every transfer. */
     mind_mcu_reset();
+
+    /* The controller's register file is CMOS: load what was saved and let
+       the clock pick up where it left off.  Without a file the defaults
+       from mind_mcu_reset stay. */
+    mind_nvr.data  = NULL;
+    mind_nvr.size  = MIND_NVR_SIZE;
+    mind_nvr.reset = mind_nvr_reset;
+    mind_nvr.start = mind_nvr_start;
+    nvr_init(&mind_nvr);
 
     mind_kbd_key   = 0x00;
     mind_kbd_valid = 0;
