@@ -144,6 +144,9 @@ struct pc98_86box_t {
     const uint8_t   *ide_bios;
     uint8_t          ipl_bank;
     uint8_t          ipl_h98s;
+    /* Experiment: RAM behind the F0000h-FFFFFh window while 43Dh selects 12h. */
+    uint8_t          h98s_shadow[0x10000];
+    mem_mapping_t    h98s_shadow_map;
     /* Experiment: the H98S E0000h-E3FFFh window as its own 16 KiB store,
      * independent of the A0000h text VRAM. */
     uint16_t         ext_tvram[0x2000];
@@ -224,8 +227,10 @@ tvram_read_lane(uint32_t addr, pc98_86box_t *d)
 
     /* A3FE2-A3FFF is the firmware memory-switch window.  It occupies the
      * low byte of each word; the high byte remains the ordinary nonexistent
-     * attribute lane. */
-    if (off >= 0x3fe2u) {
+     * attribute lane.  The H98S has no such window, it keeps its setup in
+     * the EEPROM: its ITF tests the text VRAM as plain memory and reports
+     * MEMORY ERROR at A3FE4h when the window answers instead. */
+    if (!d->ipl_h98s && off >= 0x3fe2u) {
         if (off & 1u)
             return 0xff;
         return d->core.memsw[(off >> 1) & 0x0fu];
@@ -271,7 +276,7 @@ tvram_write_lane(uint32_t addr, uint8_t val, pc98_86box_t *d)
 {
     const int      ext = (addr >= 0xe0000u) && (addr < 0xe4000u);
     const uint32_t off = ext ? (addr - 0xe0000u) : ((addr - 0xa0000u) & 0x3fffu);
-    if (off >= 0x3fe2u) {
+    if (!d->ipl_h98s && off >= 0x3fe2u) {
         if (!(off & 1u) && d->core.video_ff[6])
             d->core.memsw[(off >> 1) & 0x0fu] = val;
         return;
@@ -321,6 +326,50 @@ static uint16_t
 cg_rw(uint32_t addr, void *priv)
 {
     return (uint16_t) (cg_rb(addr, priv) | ((uint16_t) cg_rb(addr + 1u, priv) << 8));
+}
+
+static uint8_t
+h98s_shadow_rb(uint32_t addr, void *priv)
+{
+    return ((pc98_86box_t *) priv)->h98s_shadow[addr & 0xffffu];
+}
+
+static uint16_t
+h98s_shadow_rw(uint32_t addr, void *priv)
+{
+    const pc98_86box_t *d = (const pc98_86box_t *) priv;
+    const uint32_t      o = addr & 0xffffu;
+    return (uint16_t) (d->h98s_shadow[o] | ((uint16_t) d->h98s_shadow[(o + 1u) & 0xffffu] << 8));
+}
+
+static uint32_t
+h98s_shadow_rl(uint32_t addr, void *priv)
+{
+    const pc98_86box_t *d = (const pc98_86box_t *) priv;
+    uint32_t            v = 0u;
+    for (unsigned i = 0u; i < 4u; i++)
+        v |= (uint32_t) d->h98s_shadow[(addr + i) & 0xffffu] << (8u * i);
+    return v;
+}
+
+static void
+h98s_shadow_wb(uint32_t addr, uint8_t val, void *priv)
+{
+    ((pc98_86box_t *) priv)->h98s_shadow[addr & 0xffffu] = val;
+}
+
+static void
+h98s_shadow_ww(uint32_t addr, uint16_t val, void *priv)
+{
+    h98s_shadow_wb(addr, (uint8_t) val, priv);
+    h98s_shadow_wb(addr + 1u, (uint8_t) (val >> 8), priv);
+}
+
+static void
+h98s_shadow_wl(uint32_t addr, uint32_t val, void *priv)
+{
+    h98s_shadow_ww(addr, (uint16_t) val, priv);
+    h98s_shadow_ww(addr + 2u, (uint16_t) (val >> 16), priv);
 }
 
 static uint8_t
@@ -1063,6 +1112,10 @@ ipl_bank_out(uint16_t port, uint8_t val, void *priv)
          * with [0501] bit 3 clear the target is FD80:0002, the BIOS entry
          * (hcz7k[0xD802]) which is positioned to run at FD80:xxxx, so 0x02
          * selects the hcz7k low half. */
+        /* Experiment: the ITF selects 0x12, relocates itself to RAM and then
+         * runs its RAM patterns over F0000h-FFFFFh (hcz8k[0B139]), so this
+         * selection is modelled as the window showing RAM instead of ROM. */
+        const int shadow = ((val & 0x1au) == 0x12u);
         switch (val & 0x1au) {
             case 0x10u:
                 d->ipl_bank = 0u;
@@ -1079,6 +1132,11 @@ ipl_bank_out(uint16_t port, uint8_t val, void *priv)
             default:
                 return;
         }
+        if (shadow)
+            mem_mapping_enable(&d->h98s_shadow_map);
+        else
+            mem_mapping_disable(&d->h98s_shadow_map);
+        flushmmucache();
         d->flash_bank = 0xffu;
         return;
     }
@@ -2748,8 +2806,12 @@ pc98_init(const device_t *info)
     }
 
     /* VX presents a 0x18000 banked IPL window at E8000-FFFFF and mirrors the
-     * same window at FE8000-FFFFFF for the 80286 reset vector. */
-    mem_mapping_add(&d->ipl_low_map, 0x000e8000, PC98_IPL_WINDOW_SIZE,
+     * same window at FE8000-FFFFFF for the 80286 reset vector.  The PC-H98S
+     * only decodes F0000h-FFFFFh: its ITF tests E0000h-EFFFFh as plain RAM
+     * (hcz8k[0B139] block table) and banks the 64 KiB window through 43Dh. */
+    const uint32_t ipl_base = d->ipl_h98s ? 0x000f0000u : 0x000e8000u;
+    const uint32_t ipl_size = d->ipl_h98s ? 0x00010000u : PC98_IPL_WINDOW_SIZE;
+    mem_mapping_add(&d->ipl_low_map, ipl_base, ipl_size,
                     ipl_rb, ipl_rw, ipl_rl, NULL, NULL, NULL,
                     NULL, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM, d);
     mem_mapping_add(&d->ipl_high_map, 0x00fe8000, PC98_IPL_WINDOW_SIZE,
@@ -2827,13 +2889,15 @@ pc98_init(const device_t *info)
         }
     }
     if (d->ipl_h98s) {
-        /* The H98S E0000h window is a 16 KiB text VRAM (E0000h-E3FFFh). */
-        mem_mapping_add(&d->tvram_hi_map, 0x000e0000, 0x4000,
-                        tvram_rb, tvram_rw, NULL, tvram_wb, tvram_ww, NULL,
+        /* Experiment: RAM in place of the F0000h window while 43Dh = 12h. */
+        mem_mapping_add(&d->h98s_shadow_map, 0x000f0000, 0x10000,
+                        h98s_shadow_rb, h98s_shadow_rw, h98s_shadow_rl,
+                        h98s_shadow_wb, h98s_shadow_ww, h98s_shadow_wl,
                         NULL, MEM_MAPPING_EXTERNAL, d);
-        mem_mapping_add(&d->cg_hi_map, 0x000e4000, 0x1000,
-                        cg_rb, cg_rw, NULL, cg_wb, cg_ww, NULL,
-                        NULL, MEM_MAPPING_EXTERNAL, d);
+        mem_mapping_disable(&d->h98s_shadow_map);
+        /* The 640x400 layout puts the text VRAM at A0000h and RAM through
+         * EFFFFh; no window is mapped at E0000h-E4FFFh (the ITF reports
+         * MEMORY ERROR at E4004h otherwise). */
         /* Experiment (takes priority over the A4000h CG window). */
         mem_mapping_add(&d->h98_cgram_map, 0x000a4000, 0x4000,
                         h98_cgram_rb, h98_cgram_rw, NULL, h98_cgram_wb, h98_cgram_ww, NULL,
