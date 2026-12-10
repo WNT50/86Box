@@ -1367,11 +1367,15 @@ pc98_ppi_read_cb(void *opaque, unsigned port)
             if (port == 0)
                 return d->dsw2;
             if (port == 1)
-                /* The H98S ITF checks 33h bit 4 before its cold-boot flow and
-                 * takes the shutdown-resume path ([0404h]/[0406h]) when the
-                 * bit is clear, so the board must report it set at power-on,
-                 * like the SHUT0 flip-flop the reset stub reads from 35h. */
-                return (uint8_t) (pc98_rs_modem_bits(d) | ((d->dsw1 & 1) << 3) | (d->h98s ? 0x10u : 0u) | pc98_rtc_data_out(&d->rtc));
+                /* On the PC-H98, port 33h bits 4 and 3 are the SHUT0 and SHUT1
+                 * flip-flops rather than INT3 and CRTT (io_syste).  After a reset
+                 * the ITF reads bit 4 at F800:01BD: clear resumes through the
+                 * saved [0404h]/[0406h] stack, set starts a cold boot.  It must
+                 * therefore follow port C bit 7: set at power-on, clear after the
+                 * firmware drops SHUT0 and resets the CPU through F0h. */
+                return (uint8_t) (pc98_rs_modem_bits(d) | ((d->dsw1 & 1) << 3) |
+                                  (d->h98s ? ((d->sys_port_c & PC98_SYS_C_SHUT0) >> 3) : 0u) |
+                                  pc98_rtc_data_out(&d->rtc));
             /* Port C pin state: the board-level latch, which is what a read of
              * 35h returns on real hardware. */
             if (port == 2)
@@ -4471,6 +4475,20 @@ pc98_h98s_sasi_irq(void *priv, int level)
         picintc(1u << 9);
 }
 
+/* PC-H98 NMI cause register (UNDOCUMENTED 9801/9821 Vol.2, io_nmi): bit 4 is
+ * an onboard memory parity error and bit 2 one on an expansion slot; reading
+ * this port, or 0033h, clears both flags.  The ITF polls it after every block
+ * of the RAM test (hcz8k[0B1xx], [0B2A1]) and stops with PARITY ERROR when
+ * bit 4 is set.  Nothing here generates parity, so the flags are always
+ * clear; the other bits are undocumented. */
+static uint8_t
+pc98_h98s_nmi_cause_in(uint16_t port, void *priv)
+{
+    (void) port;
+    (void) priv;
+    return 0x00u;
+}
+
 static uint8_t
 pc98_h98s_sasi_in(uint16_t port, void *priv)
 {
@@ -4883,6 +4901,7 @@ pc98_install_io(pc98_mb_t *d)
                       pc98_h98s_sasi_out, NULL, NULL, d);
         io_sethandler(0x0082, 1, pc98_h98s_sasi_in, NULL, NULL,
                       pc98_h98s_sasi_out, NULL, NULL, d);
+        io_sethandler(0x98f0, 1, pc98_h98s_nmi_cause_in, NULL, NULL, NULL, NULL, NULL, d);
     }
     if (a20_has_f6(d->model) || d->h98s)
         io_sethandler(0xf6, 1, a20_in, NULL, NULL, a20_out, NULL, NULL, d);
