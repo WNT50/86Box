@@ -273,10 +273,10 @@ static const uint8_t arsenic_lcd_edid[128] = {
    mode is up: entry 15 is the white background, 9 the grey status bar and
    12 the blue progress blocks. */
 static const uint32_t ars_boot_palette[16] = {
-    0xff000000, 0xff333399, 0xff3a6ea5, 0xff808000,
-    0xff000080, 0xff008080, 0xff6daace, 0xff800000,
-    0xffffff00, 0xffc0c0c0, 0xff808080, 0xffaeceeb,
-    0xff0000ff, 0xff008000, 0xff00ffff, 0xffffffff
+    0xff000000, 0xff00299c, 0xff3a6ea5, 0xff0073de,
+    0xff808080, 0xffd85a00, 0xffd73b00, 0xff0099ff,
+    0xffefbe9a, 0xffc0c0c0, 0xffff3300, 0xff008600,
+    0xffffce00, 0xff282820, 0xffd85e00, 0xffffffff
 };
 
 static int
