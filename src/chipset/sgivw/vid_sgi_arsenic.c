@@ -439,34 +439,27 @@ arsenic_blit_frame(ars_t *dev)
     /* The WID table says how the pixels are packed. */
     dev->fb_cmode = (int) ((dev->regs[VW_ARS_REG_MODE_REGS_START] >> 2) & 0x07);
 
-    /* FRM_SIZE_TILE holds the line pitch as whole 512-byte tiles in bits
-       12..5 plus the leftover in 32-byte units in bits 4..0: SGLFB.SYS
-       divides the mode table's pitch by 0x200, shifts the quotient into
-       bits 5..12 and ors in the remainder divided by 0x20 (0x24 for a
-       640-byte line, 0x40 for 1024). */
-    dev->fb_stride = (tiles * 512) + (int) (tile & 0x1f) * 32;
+    /* FRM_SIZE_TILE carries the line pitch as whole 512-byte tiles in bits
+       12..5 plus the leftover in bits 4..0.  The display walks the line
+       rounded up to whole tiles, which is what the 640/800/1280-byte
+       modes rely on (1024/1024/1536).  The boot video is the exception: it
+       leaves the leftover at zero and asks for two tiles while drawing
+       640-byte lines. */
+    dev->fb_stride = tiles * 512;
 
-    /* In linear mode the DBE walks the frame buffer by the active line
-       width taken from the video timing: FRM_WIDTH_TILE only says how far
-       the line is rounded up (the 640x480 mode asks for two 512-byte tiles,
-       but the driver's line_length stays 640), so the tile count on its own
-       shears every line by the padding. */
-    {
-        uint32_t hblank = dev->regs[VW_ARS_REG_RETRACE_HBLANK];
-        /* The field counts whole eight-dot groups: the firmware's 1024-wide
-           mode leaves 1019 and SGLFB's 640-wide mode leaves 635, both with
-           the low three bits set, so round up to the next group. */
-        int      hdisp  = ((int) ((hblank >> 12) & 0x0fff) + 7) & ~7;
-        int      hbytes = hdisp * dev->fb_bpp;
+    /* In linear mode the active width comes from the video timing; it only
+       replaces the tile count when the guest left the leftover field at
+       zero and drew fewer bytes than the tile count implies (the boot video
+       draws 640-byte lines into a two-tile pitch). */
+    if ((fb & 0x00000002) != 0) {
+        uint32_t hb = dev->regs[VW_ARS_REG_RETRACE_HBLANK];
+        int      hd = ((int) ((hb >> 12) & 0x0fff) + 7) & ~7;
+        int      hbytes = hd * dev->fb_bpp;
 
-        /* Only a believable active width may override the tile count: the
-           firmware's 1024x768 mode leaves 1019 in VT_HBLANK, which shears the
-           whole screen, so require a multiple of 8 that also agrees with the
-           tile rounding (a line may be padded by less than one tile). */
-        if (((fb & 0x00000002) != 0) && (hbytes > 0) &&
-            ((hbytes & 7) == 0) && (hbytes <= dev->fb_stride) &&
-            ((dev->fb_stride - hbytes) < 512)) {
-            dev->fb_stride = hbytes;
+        if ((hd >= 320) && (hd <= 2048) && (hbytes > 0) && (hbytes <= 4096)) {
+            dev->fb_stride = (hbytes + 511) & ~511;
+            if (((tile & 0x1f) == 0) && (hbytes < (tiles * 512)))
+                dev->fb_stride = hbytes;
         }
     }
     /* 0x10010 carries the active display size as width << 12 | height.  It is
