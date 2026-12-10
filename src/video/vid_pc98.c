@@ -232,9 +232,10 @@ tvram_read_lane(uint32_t addr, pc98_86box_t *d)
     }
 
     /* Attribute RAM has no odd byte lane on the standard PC-98 text VRAM.
-     * The H98 window is modelled full width: the ITF POST verifies
-     * 0055h-stepped patterns over the whole array. */
-    if (!ext && off >= 0x2000u && (off & 1u))
+     * The H98S is full width instead: its ITF POST writes AAAA/5555 words
+     * across all 16 KiB (hcz8k[0ABA4] reports a mismatch at A000:2004h
+     * otherwise) and prints TEXT VIDEO RAM ERROR when it reads them back. */
+    if (!ext && !d->ipl_h98s && off >= 0x2000u && (off & 1u))
         return 0xff;
 
     uint16_t w = ext ? d->ext_tvram[off >> 1] : d->core.tvram[(off >> 1) & 0x1fffu];
@@ -275,7 +276,7 @@ tvram_write_lane(uint32_t addr, uint8_t val, pc98_86box_t *d)
             d->core.memsw[(off >> 1) & 0x0fu] = val;
         return;
     }
-    if (!ext && off >= 0x2000u && (off & 1u))
+    if (!ext && !d->ipl_h98s && off >= 0x2000u && (off & 1u))
         return;
 
     uint16_t *p = ext ? &d->ext_tvram[off >> 1] : &d->core.tvram[(off >> 1) & 0x1fffu];
