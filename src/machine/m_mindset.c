@@ -48,6 +48,11 @@
    the controller's data port into memory. */
 #define MIND_FDC_DMA_CH   1
 
+/* The display is a device of its own: it owns the display RAM and drives the
+   two interrupt lines the 80186's ICU answers. */
+extern const device_t mindset_video_device;
+extern void mindset_video_set_irq(void (*cb)(void *priv, int line, int level), void *priv);
+
 /* The system controller keeps a 256-byte register file that the BIOS reaches
    through an index port and a data port; the sound controller is wired the
    same way.  The values below are what the firmware answers on the board. */
@@ -73,6 +78,17 @@ static uint8_t mind_kbd_queue[16];
 static int     mind_kbd_qhead;
 static int     mind_kbd_qtail;
 static int     mind_kbd_qcount;
+
+/* The display leaves two separate lines: INT1 is vertical blank, held as a
+   level, and INT2 the scan-line compare, a short pulse.  Merging them makes
+   the BIOS read back the control word at the wrong moment and its display
+   self-test fails. */
+static void
+mind_display_irq(UNUSED(void *priv), int line, int level)
+{
+    if (mind_pcb != NULL)
+        i8018x_pcb_icu_int(mind_pcb, line, level);
+}
 
 static uint8_t
 mind_bcd(uint8_t val)
@@ -303,61 +319,6 @@ mind_snd_index_writew(uint16_t port, uint16_t val, void *priv)
 {
     mind_snd_index_write(port, (uint8_t) (val & 0xff), priv);
     mind_snd_data_write(port + 1, (uint8_t) (val >> 8), priv);
-}
-
-/* The board has 32 KB of display RAM of its own; the CPU reaches it through
-   a window in its address space.  Until the GCP is modelled this is plain
-   storage, which is what the BIOS needs to keep its screen state in (the
-   keyboard handler reads the configuration-screen flag out of it). */
-static uint8_t       mind_vram[0x8000];
-static mem_mapping_t mind_vram_map;
-
-static uint8_t
-mind_vram_read(uint32_t addr, UNUSED(void *priv))
-{
-    return mind_vram[(addr - 0xb8000) & 0x7fff];
-}
-
-static uint16_t
-mind_vram_readw(uint32_t addr, void *priv)
-{
-    uint32_t off = (addr - 0xb8000) & 0x7fff;
-
-    return (uint16_t) (mind_vram_read(off + 0xb8000, priv) |
-                       (mind_vram_read(((off + 1) & 0x7fff) + 0xb8000, priv) << 8));
-}
-
-static uint32_t
-mind_vram_readl(uint32_t addr, void *priv)
-{
-    uint32_t off = (addr - 0xb8000) & 0x7fff;
-
-    return (uint32_t) mind_vram_readw(off + 0xb8000, priv) |
-           ((uint32_t) mind_vram_readw(((off + 2) & 0x7fff) + 0xb8000, priv) << 16);
-}
-
-static void
-mind_vram_write(uint32_t addr, uint8_t val, UNUSED(void *priv))
-{
-    mind_vram[(addr - 0xb8000) & 0x7fff] = val;
-}
-
-static void
-mind_vram_writew(uint32_t addr, uint16_t val, void *priv)
-{
-    uint32_t off = (addr - 0xb8000) & 0x7fff;
-
-    mind_vram_write(off + 0xb8000, (uint8_t) (val & 0xff), priv);
-    mind_vram_write(((off + 1) & 0x7fff) + 0xb8000, (uint8_t) (val >> 8), priv);
-}
-
-static void
-mind_vram_writel(uint32_t addr, uint32_t val, void *priv)
-{
-    uint32_t off = (addr - 0xb8000) & 0x7fff;
-
-    mind_vram_writew(off + 0xb8000, (uint16_t) (val & 0xffff), priv);
-    mind_vram_writew(((off + 2) & 0x7fff) + 0xb8000, (uint16_t) (val >> 16), priv);
 }
 
 /* The 8272A hangs off the board's own ports: the CPU moves every byte through
@@ -600,18 +561,16 @@ machine_mindset_init(const machine_t *model)
        board itself has no separate 8237 or 8259. */
     machine_common_init(model);
 
-    /* The display RAM window; the GCP will take it over once it is modelled. */
-    memset(mind_vram, 0x00, sizeof(mind_vram));
-    mem_mapping_add(&mind_vram_map, 0xb8000, 0x8000,
-                    mind_vram_read, mind_vram_readw, mind_vram_readl,
-                    mind_vram_write, mind_vram_writew, mind_vram_writel,
-                    NULL, MEM_MAPPING_EXTERNAL, NULL);
+    /* The display owns the 32 KB of display RAM and the GCP's ports. */
+    device_add(&mindset_video_device);
 
     /* 80186 on-chip peripherals: the ICU answers the board's interrupt lines
        and the DMA unit owns channel 1 for the floppy. */
     mind_pcb = device_add(&i8018x_pcb_device);
-    if (mind_pcb != NULL)
+    if (mind_pcb != NULL) {
         i8018x_pcb_set_dma_channels(mind_pcb, -1, MIND_FDC_DMA_CH);
+        mindset_video_set_irq(mind_display_irq, NULL);
+    }
 
     /* Both controllers talk through an index port and a data port; the BIOS
        polls the status byte before every transfer. */
