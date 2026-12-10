@@ -25,14 +25,16 @@
 #include <string.h>
 #define HAVE_STDARG_H
 #include <86box/86box.h>
+#include <86box/timer.h>
 #include <86box/device.h>
+#include <86box/dma.h>
+#include <86box/fdc.h>
 #include <86box/i8018x.h>
 #include <86box/io.h>
 #include <86box/keyboard.h>
 #include <86box/mem.h>
 #include <86box/machine.h>
 #include <86box/rom.h>
-#include <86box/timer.h>
 #include <86box/plat_unused.h>
 
 /* Two 16 KB EPROMs on the 16-bit bus: U60 drives the even (low) byte lane
@@ -358,6 +360,195 @@ mind_vram_writel(uint32_t addr, uint32_t val, void *priv)
     mind_vram_writew(((off + 2) & 0x7fff) + 0xb8000, (uint16_t) (val >> 16), priv);
 }
 
+/* The 8272A hangs off the board's own ports: the CPU moves every byte through
+   8054h and channel 1 of the 80186's DMA unit does the memory side.  The host
+   side keeps a queue between the two and the terminal count the BIOS arms. */
+#define MIND_FIFO_SIZE 0x8000
+
+typedef struct {
+    uint8_t  buf[MIND_FIFO_SIZE];
+    int      head;
+    int      tail;
+    int      count;
+    uint32_t left; /* bytes the terminal count still covers */
+} mind_fifo_t;
+
+static mind_fifo_t mind_datafifo;
+static fdc_t      *mind_fdc;
+static pc_timer_t  mind_fdc_timer;
+static int         mind_fdc_sched;   /* interrupt pending, waiting out its delay */
+static int         mind_fdc_latched; /* the line is held up until the BIOS acks */
+
+static void
+mind_fifo_reset(mind_fifo_t *q)
+{
+    q->head = 0;
+    q->tail = 0;
+    q->count = 0;
+    q->left = 0;
+}
+
+static void
+mind_fifo_push(mind_fifo_t *q, uint8_t val)
+{
+    if (q->count >= MIND_FIFO_SIZE)
+        return;
+
+    q->buf[q->tail] = val;
+    q->tail = (q->tail + 1) % MIND_FIFO_SIZE;
+    q->count++;
+}
+
+static int
+mind_fifo_pop(mind_fifo_t *q)
+{
+    int val;
+
+    if (q->count == 0)
+        return -1;
+
+    val = q->buf[q->head];
+    q->head = (q->head + 1) % MIND_FIFO_SIZE;
+    q->count--;
+
+    return val;
+}
+
+/* One byte of the channel's traffic.  The controller's DMA descriptor names
+   the memory side, so the board hands the byte to the 80186 unit, which
+   deposits or fetches it and reports the terminal count back. */
+static int
+mind_fdc_dma_read(UNUSED(void *priv))
+{
+    return dma_channel_read(MIND_FDC_DMA_CH);
+}
+
+static int
+mind_fdc_dma_write(UNUSED(void *priv), uint8_t val)
+{
+    return dma_channel_write(MIND_FDC_DMA_CH, val);
+}
+
+static void
+mind_fdc_drq(UNUSED(void *priv), UNUSED(int set))
+{
+}
+
+/* The BIOS's floppy interrupt handler asks the system MCU about register 2 and
+   reads bit 0 as "the controller finished"; without it every interrupt is
+   taken for a failure and the boot gives up. */
+static void
+mind_fdc_irq(UNUSED(void *priv), int set)
+{
+    if (set) {
+        mind_fdc_sched = 1;
+        mind_sys.regs[0x02] |= 0x01;
+        timer_set_delay_u64(&mind_fdc_timer, 200 * TIMER_USEC);
+    }
+}
+
+static const fdc_host_t mind_fdc_host = {
+    .dma_read  = mind_fdc_dma_read,
+    .dma_write = mind_fdc_dma_write,
+    .drq       = mind_fdc_drq,
+    .irq       = mind_fdc_irq
+};
+
+static void
+mind_fdc_raise(UNUSED(void *priv))
+{
+    if (!mind_fdc_sched)
+        return;
+
+    mind_fdc_sched   = 0;
+    mind_fdc_latched = 1;
+
+    if (mind_pcb != NULL)
+        i8018x_pcb_icu_int(mind_pcb, 0, 1);
+}
+
+/* 8050h: drive select, motor and the reset pulse, in the board's own layout. */
+static void
+mind_fdc_ctrl_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
+{
+    uint8_t dor = 0x0c; /* enabled, out of reset */
+
+    if (val & 0x01)
+        dor |= 0x01; /* selected drive */
+
+    if (val & 0x02)
+        dor |= (uint8_t) (0x10 << (val & 1)); /* motor for that drive */
+
+    /* The board's bit 2 is a reset pulse, the opposite sense of the PC's DOR
+       bit.  A reset starts the controller over, and its own interrupt is what
+       the BIOS waits for, so the enable bit is dropped and raised again. */
+    if (val & 0x04) {
+        mind_fdc_sched   = 0;
+        mind_fdc_latched = 0;
+
+        if (mind_pcb != NULL)
+            i8018x_pcb_icu_int(mind_pcb, 0, 0);
+
+        fdc_write(0x03f2, (uint8_t) (dor & ~0x04), mind_fdc);
+    }
+
+    fdc_write(0x03f2, dor, mind_fdc);
+}
+
+static uint8_t
+mind_fdc_msr_read(UNUSED(uint16_t port), UNUSED(void *priv))
+{
+    return fdc_read(0x03f4, mind_fdc);
+}
+
+static uint8_t
+mind_fdc_data_read(UNUSED(uint16_t port), UNUSED(void *priv))
+{
+    return fdc_read(0x03f5, mind_fdc);
+}
+
+static void
+mind_fdc_data_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
+{
+    fdc_write(0x03f5, val, mind_fdc);
+}
+
+static uint8_t
+mind_fdc_dma_read_port(UNUSED(uint16_t port), UNUSED(void *priv))
+{
+    int val = mind_fifo_pop(&mind_datafifo);
+
+    if ((val < 0) && (mind_datafifo.left != 0))
+        val = 0xff;
+
+    return (uint8_t) ((val < 0) ? 0xff : val);
+}
+
+static void
+mind_fdc_dma_write_port(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
+{
+    mind_fifo_push(&mind_datafifo, val);
+}
+
+static void
+mind_fdc_count_write(UNUSED(uint16_t port), uint16_t val, UNUSED(void *priv))
+{
+    mind_datafifo.left = val;
+}
+
+static uint8_t
+mind_fdc_ack_read(UNUSED(uint16_t port), UNUSED(void *priv))
+{
+    if (mind_fdc_latched) {
+        mind_fdc_latched = 0;
+
+        if (mind_pcb != NULL)
+            i8018x_pcb_icu_int(mind_pcb, 0, 0);
+    }
+
+    return 0x00;
+}
+
 /* Temporary instrumentation (MIND_TRACE=1): a census observer for the
    real I/O space.  Everything from 8000h up is board I/O (the reset code
    opens with an OUT to FFFA0h), so the window spans 8000h-FFFFh.  The
@@ -450,6 +641,41 @@ machine_mindset_init(const machine_t *model)
     io_sethandler(0x82a2, 0x0001,
                   mind_snd_status_read, mind_snd_status_readw, NULL,
                   mind_snd_index_write, mind_snd_index_writew, NULL, NULL);
+
+    /* The 8272A runs as a hosted controller: its PC-side port model is where
+       the commands and results live, while the board's own ports below carry
+       the bytes and the reset pulse. */
+    mind_fifo_reset(&mind_datafifo);
+    mind_fdc_sched   = 0;
+    mind_fdc_latched = 0;
+    timer_add(&mind_fdc_timer, mind_fdc_raise, NULL, 0);
+
+    mind_fdc = (fdc_t *) device_add(&fdc_hosted_nec_device);
+    if (mind_fdc != NULL) {
+        /* The board's drives run at 250 kbit/s, double density; the hosted
+           controller's default is high density and then cannot find a sector. */
+        mind_fdc->rate = 2;
+        fdc_set_host(mind_fdc, &mind_fdc_host, NULL);
+    }
+
+    io_sethandler(0x8050, 0x0001,
+                  NULL, NULL, NULL,
+                  mind_fdc_ctrl_write, NULL, NULL, NULL);
+    io_sethandler(0x8054, 0x0001,
+                  mind_fdc_dma_read_port, NULL, NULL,
+                  mind_fdc_dma_write_port, NULL, NULL, NULL);
+    io_sethandler(0x8058, 0x0001,
+                  NULL, NULL, NULL,
+                  NULL, mind_fdc_count_write, NULL, NULL);
+    io_sethandler(0x805c, 0x0001,
+                  mind_fdc_ack_read, NULL, NULL,
+                  NULL, NULL, NULL, NULL);
+    io_sethandler(0x8060, 0x0001,
+                  mind_fdc_msr_read, NULL, NULL,
+                  NULL, NULL, NULL, NULL);
+    io_sethandler(0x8062, 0x0001,
+                  mind_fdc_data_read, NULL, NULL,
+                  mind_fdc_data_write, NULL, NULL, NULL);
 
     timer_add(&mind_rtc_timer, mind_rtc_tick, NULL, 0);
     timer_set_delay_u64(&mind_rtc_timer, (uint64_t) TIMER_USEC * 1000000u);
