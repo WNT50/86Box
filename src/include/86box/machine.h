@@ -1878,6 +1878,7 @@ extern const device_t  mindset_device;
 extern const device_t  mindset_video_device;
 extern const device_t  mindset_snd_device;
 #endif
+extern void            mindset_snd_window_id(int on);
 extern int             machine_mindset_init(const machine_t *);
 
 /* m_v86p.c */

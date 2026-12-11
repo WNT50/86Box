@@ -56,9 +56,24 @@ typedef struct {
     uint32_t acc;        /* fractional machine cycles it is owed */
     uint32_t sample_acc; /* the same, for the ones the audio clock owes */
     void    *source;     /* the mixer's input from P1 and P2 */
+    int      module;     /* this instance is the stereo module, on the right */
     uint8_t  p1;         /* the sample the D/A converter is holding */
     uint8_t  p2;         /* the volume it scales that sample by */
 } mindset_snd_t;
+
+/* The stereo module plugs into a module socket: the system controller's P2
+   bit 6 switches every socket's window between reading the module's ID and
+   reaching the module itself.  Only one module can be answered here, so the
+   flag and the presence of the second processor are file-wide. */
+static int mind_snd_windows_id; /* the sockets are in ID mode */
+static int mind_snd_stereo;     /* the second processor is plugged in */
+
+/* Called from the system controller's output port. */
+void
+mindset_snd_window_id(int on)
+{
+    mind_snd_windows_id = !!on;
+}
 
 static void
 mind_snd_poll(mindset_snd_t *snd)
@@ -141,8 +156,17 @@ mind_snd_get_buffer(int32_t *buffer, uint16_t len, void *priv)
         level = (int32_t) ((int8_t) (snd->p1 - 0x80)) * (int32_t) snd->p2 / 255;
         level *= 0x40;
 
-        buffer[c * 2]       += level;
-        buffer[(c * 2) + 1] += level;
+        /* The second processor is the stereo module: it owns the right
+           channel while the board's own one keeps the left.  Without it the
+           board is a mono machine and feeds both. */
+        if (snd->module)
+            buffer[(c * 2) + 1] += level;
+        else if (mind_snd_stereo)
+            buffer[c * 2] += level;
+        else {
+            buffer[c * 2]       += level;
+            buffer[(c * 2) + 1] += level;
+        }
     }
 
     snd->tsc += ((uint64_t) len * 1000000u) / (uint32_t) rate;
@@ -188,8 +212,59 @@ mind_snd_data_write(UNUSED(uint16_t port), uint8_t val, void *priv)
     upi42_master_write_data(snd->mcu, val);
 }
 
+/* In a module socket the two mailbox ports sit at offsets 0 and 2 of the
+   window, the spacing the board's own 82A0h/82A2h pair has: the BIOS takes
+   the socket address from the ID table, adds two for the register port, and
+   its shared helper subtracts two again to reach the data port.  While the
+   sockets are in ID mode any offset answers with the module's ID and writes
+   are ignored. */
+#define MIND_SND_MODULE_ID 0x13
+
+static uint8_t
+mind_snd_module_read(uint16_t port, void *priv)
+{
+    if (mind_snd_windows_id)
+        return MIND_SND_MODULE_ID;
+
+    if (port & 2)
+        return mind_snd_status_read(port, priv);
+
+    return mind_snd_data_read(port, priv);
+}
+
+static void
+mind_snd_module_write(uint16_t port, uint8_t val, void *priv)
+{
+    if (mind_snd_windows_id)
+        return;
+
+    if (port & 2)
+        mind_snd_cmd_write(port, val, priv);
+    else
+        mind_snd_data_write(port, val, priv);
+}
+
+static const device_t mindset_snd_module_device;
+
+static const device_config_t mind_snd_config[] = {
+  // clang-format off
+    {
+        .name           = "stereo_module",
+        .description    = "Stereo Sound Module",
+        .type           = CONFIG_BINARY,
+        .default_string = NULL,
+        .default_int    = 1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+  // clang-format on
+};
+
 static void *
-mind_snd_init(UNUSED(const device_t *info))
+mind_snd_init(const device_t *info)
 {
     mindset_snd_t *snd;
     FILE          *fp;
@@ -197,6 +272,8 @@ mind_snd_init(UNUSED(const device_t *info))
     snd = (mindset_snd_t *) calloc(1, sizeof(mindset_snd_t));
     if (snd == NULL)
         return NULL;
+
+    snd->module = (info->local != 0);
 
     fp = rom_fopen(MIND_SND_ROM, "rb");
     if (fp == NULL) {
@@ -227,18 +304,33 @@ mind_snd_init(UNUSED(const device_t *info))
     snd->p1         = 0x80; /* the converter idles at mid scale */
     snd->p2         = 0x00; /* and the board comes up silent */
 
-    io_sethandler(0x82a0, 0x0001,
-                  mind_snd_data_read, NULL, NULL,
-                  mind_snd_data_write, NULL, NULL, snd);
-    io_sethandler(0x82a2, 0x0001,
-                  mind_snd_status_read, NULL, NULL,
-                  mind_snd_cmd_write, NULL, NULL, snd);
+    if (snd->module) {
+        /* The module answers its socket's window; the system controller picks
+           between the ID and the registers. */
+        mind_snd_stereo = 1;
+
+        io_sethandler(0x8080, 0x0040,
+                      mind_snd_module_read, NULL, NULL,
+                      mind_snd_module_write, NULL, NULL, snd);
+    } else {
+        io_sethandler(0x82a0, 0x0001,
+                      mind_snd_data_read, NULL, NULL,
+                      mind_snd_data_write, NULL, NULL, snd);
+        io_sethandler(0x82a2, 0x0001,
+                      mind_snd_status_read, NULL, NULL,
+                      mind_snd_cmd_write, NULL, NULL, snd);
+    }
 
     snd->source = sound_source_add_stream(I_NORMAL, mind_snd_get_buffer, snd);
     if (snd->source != NULL)
-        sound_source_set_label(snd->source, "Mindset Sound");
+        sound_source_set_label(snd->source, snd->module ? "Mindset Stereo Sound" : "Mindset Sound");
 
-    pclog("[MIND] sound: 253006 firmware at 82A0/82A2\n");
+    pclog("[MIND] sound: 253006 firmware at %s\n", snd->module ? "8080" : "82A0/82A2");
+
+    /* The stereo module is an option of the board's own sound: it plugs into
+       the first module socket and is a second copy of the same processor. */
+    if (!snd->module && device_get_config_int("stereo_module"))
+        device_add(&mindset_snd_module_device);
 
     return snd;
 }
@@ -247,6 +339,9 @@ static void
 mind_snd_close(void *priv)
 {
     mindset_snd_t *snd = (mindset_snd_t *) priv;
+
+    if (snd->module)
+        mind_snd_stereo = 0;
 
     if (snd->source != NULL)
         sound_source_remove(snd->source);
@@ -276,6 +371,22 @@ const device_t mindset_snd_device = {
     .internal_name = "mindset_snd",
     .flags         = 0,
     .local         = 0,
+    .init          = mind_snd_init,
+    .close         = mind_snd_close,
+    .reset         = mind_snd_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = mind_snd_config
+};
+
+/* The second processor of the optional module: the same firmware and the same
+   converter, but answering its socket's window and driving the right channel. */
+static const device_t mindset_snd_module_device = {
+    .name          = "Mindset Stereo Sound Module",
+    .internal_name = "mindset_snd_module",
+    .flags         = 0,
+    .local         = 1,
     .init          = mind_snd_init,
     .close         = mind_snd_close,
     .reset         = mind_snd_reset,

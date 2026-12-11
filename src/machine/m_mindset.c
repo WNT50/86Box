@@ -233,12 +233,24 @@ mind_mcu_irq_out(UNUSED(void *priv), int level)
         i8018x_pcb_icu_int(mind_pcb, 3, level || mind_kbd_ready);
 }
 
+/* The firmware's P2 carries the three front LEDs in bits 0-2 and the module
+   sockets' mode in bit 6: low puts every socket's window into its ID mode,
+   high gives them back to the modules.  Bit 7 is the interrupt line and comes
+   out through irq_out instead.  The BIOS sets and clears it around its scan for
+   installed modules. */
+static void
+mind_mcu_port_out(UNUSED(void *priv), int port, uint8_t val)
+{
+    if (port == 2)
+        mindset_snd_window_id(!(val & 0x40));
+}
+
 static const upi42_hooks mind_mcu_hooks = {
     .t0_in    = mind_mcu_t0_in, /* held low: external interrupts are mailbox ones */
     .t1_in    = mind_mcu_t1_in, /* the board's floppy-completion latch */
     .p1_in    = NULL,
     .p2_in    = NULL,
-    .port_out = NULL,
+    .port_out = mind_mcu_port_out,
     .irq_out  = mind_mcu_irq_out
 };
 
