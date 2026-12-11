@@ -2356,11 +2356,11 @@ pc98_fdc_apply_core_route(pc98_mb_t *d)
      * IRQ11; on the H98S the ITF installs its FDD ISR (0x55E bits) on INT 13h
      * for the 1MB interface, the same line the wrapper uses for its seeks. */
     fdc_set_irq(d->fdc, bank ? 11 : 10);
-    /* The H98S ITF drives the 1MB interface through DMA channel 1: right before
-     * each READ DATA it programs 05h/07h (address, byte count), writes mode
-     * register 17h with the channel bits set to 1 and unmasks it through 15h.
-     * The VX BIOS uses channel 2 for the same interface. */
-    fdc_set_dma_ch(d->fdc, bank ? (d->h98s ? 1 : 2) : 3);
+    /* The 1MB interface moves data through DMA channel 2.  The H98S ITF
+     * programs 09h/0Bh (channel 2 address and byte count), writes mode
+     * register 17h with 46h (channel 2, single mode, write transfer) and
+     * unmasks it through 15h with 02h right before each READ DATA. */
+    fdc_set_dma_ch(d->fdc, bank ? 2 : 3);
 }
 
 /* Switch register read back at 94h (1MB) or CCh (640KB).  TYP0/TYP1 describe
