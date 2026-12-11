@@ -10,10 +10,11 @@
  *
  *          The Mindset (1984) is an MS-DOS-compatible machine built around
  *          an 80186: a 32 KB BIOS made of two 16 KB EPROMs on a 16-bit bus,
- *          256 KB of RAM and 32 KB of display RAM driven by a graphics
- *          coprocessor.  Two 8042s (system and sound controllers) and an
- *          8749 keyboard scanner share the board with the CPU, and the CPU
- *          reaches them through mailbox ports rather than chip registers.
+ *          64 to 256 KB of RAM in 32 KB banks and 32 KB of display RAM driven
+ *          by a graphics coprocessor.  Two 8042s (system and sound
+ *          controllers) and an 8749 keyboard scanner share the board with the
+ *          CPU, and the CPU reaches them through mailbox ports rather than
+ *          chip registers.
  *
  * Authors: WNT50
  *
@@ -53,7 +54,6 @@
 
 /* The display is a device of its own: it owns the display RAM and drives the
    two interrupt lines the 80186's ICU answers. */
-extern const device_t mindset_video_device;
 extern void mindset_video_set_irq(void (*cb)(void *priv, int line, int level), void *priv);
 
 /* The system controller keeps a 256-byte register file that the BIOS reaches

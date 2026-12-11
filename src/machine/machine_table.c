@@ -3782,11 +3782,11 @@ const machine_t machines[] = {
             .max_multi   = 0
         },
         .bus_flags = MACHINE_PC,
-        .flags     = MACHINE_FLAGS_NONE,
+        .flags     = MACHINE_VIDEO_FIXED,
         .ram       = {
-            .min  = 256,
+            .min  = 64,
             .max  = 256,
-            .step = 256
+            .step = 32
         },
         .nvrmask                  = 15,
         .jumpered_ecp_dma         = 0,
@@ -3803,7 +3803,7 @@ const machine_t machines[] = {
         .device                   = &mindset_device,
         .kbd_device               = NULL,
         .fdc_device               = NULL,
-        .vid_device               = NULL,
+        .vid_device               = &mindset_video_device,
         .snd_device               = NULL,
         .net_device               = NULL,
         .aliases                  = { "" }

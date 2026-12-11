@@ -1875,6 +1875,7 @@ extern int             machine_tandy2000_init(const machine_t *);
 /* m_mindset.c */
 #ifdef EMU_DEVICE_H
 extern const device_t  mindset_device;
+extern const device_t  mindset_video_device;
 #endif
 extern int             machine_mindset_init(const machine_t *);
 
