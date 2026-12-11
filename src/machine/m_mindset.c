@@ -74,12 +74,15 @@ static pc_timer_t           mind_rtc_timer;
    it as register 2 bit 0 through its T1 pin. */
 static void mind_fdc_complete_ack(void);
 
-/* The board's floppy-completion latch: set when the 8272 finishes an operation,
-   released once the BIOS has read it back.  The system controller samples it
-   on its T1 pin, and the firmware answers a read of register 2 with that pin
-   (0299h: bit1 of the command selects the T1 path), so this is the "controller
-   finished" bit the BIOS's floppy interrupt handler tests. */
-static int mind_fdc_latched;
+/* The 8272's interrupt lands on two latches at once.  The board's latch holds
+   the ICU's INT0 level and is cleared by the ack port read (805Ch); the
+   controller keeps its own, reported as register 2 bit 0 over the T1 pin and
+   cleared when the BIOS reads that register.  The BIOS's reset flow reads the
+   ack port before it looks at register 2, so merging the two loses the
+   completion before it is seen. */
+static int mind_fdc_latched;   /* board latch: the ICU's INT0 level */
+static int mind_fdc_done;      /* controller latch: register 2 bit 0, on T1 */
+static int mind_fdc_data_cmd;  /* a media command is on the 8272 */
 
 /* The real system controller: U17 runs the mailbox protocol itself, with the
    register file living in its internal RAM (register N = RAM 20h+N, which the
@@ -209,13 +212,13 @@ mind_mcu_t0_in(UNUSED(void *priv))
     return 0;
 }
 
-/* T1 carries the board's floppy-completion latch.  The firmware answers a read
-   of register 2 with this pin (02A5h-02AAh), which is how the BIOS's floppy
-   interrupt handler learns that the controller finished the operation. */
+/* T1 carries the controller's own completion latch.  The firmware answers a
+   read of register 2 with this pin (02A5h-02AAh), which is how the BIOS's
+   floppy interrupt handler learns that the controller finished the operation. */
 static int
 mind_mcu_t1_in(UNUSED(void *priv))
 {
-    return mind_fdc_latched;
+    return mind_fdc_done;
 }
 
 /* The firmware's INT pin output feeds the board's INT3 line. */
@@ -573,9 +576,13 @@ mind_sys_data_read(UNUSED(uint16_t port), UNUSED(void *priv))
         ret = upi42_master_read_data(mind_mcu);
 
         /* Register 2 is the completion bit the firmware reports on T1, so the
-           read is also the acknowledgement that ends the floppy operation. */
-        if ((mind_sys.idx & 0x7f) == 0x02)
+           read is also the acknowledgement that ends the floppy operation: it
+           clears the controller's own latch once answered, and the MCU's ack
+           takes the board's latch down with it. */
+        if ((mind_sys.idx & 0x7f) == 0x02) {
+            mind_fdc_done = 0;
             mind_fdc_complete_ack();
+        }
 
         return ret;
     }
@@ -766,18 +773,32 @@ mind_fdc_drq(UNUSED(void *priv), UNUSED(int set))
 }
 
 /* The BIOS's floppy interrupt handler asks the system MCU about register 2 and
-   reads bit 0 as "the controller finished"; without it every interrupt is
-   taken for a failure and the boot gives up.  With the real firmware that bit
-   is the T1 pin, which mind_fdc_raise drives together with the ICU line; the
-   static register file keeps the written-in bit when there is no dump. */
+   reads bit 0 as "the controller finished".  Only a media command ends with
+   one: the interrupts that end a reset, seek or recalibrate read back as
+   zero, and the handler flags those in the BDA for the command's wait loop.
+   A media command also takes the diskette-interrupt flag in the BDA (0x3E
+   bit 7, the PC convention) - on the board the handler's success path gets
+   there through the event pump, which this build does not model - and the
+   INT13 flow waits on that bit before it reads the result, so the board
+   sets it as the interrupt is raised.  The ICU latch waits out the 200 us,
+   which keeps the reset-time interrupt from mixing with a command
+   completion on the line. */
 static void
 mind_fdc_irq(UNUSED(void *priv), int set)
 {
+    extern uint8_t *ram;
+
     if (set) {
         mind_fdc_sched = 1;
 
-        if (mind_mcu == NULL)
-            mind_sys.regs[0x02] |= 0x01;
+        if (mind_fdc_data_cmd) {
+            mind_fdc_data_cmd = 0;
+            mind_fdc_done     = 1;
+            ram[0x43e] |= 0x80;
+
+            if (mind_mcu == NULL)
+                mind_sys.regs[0x02] |= 0x01;
+        }
 
         timer_set_delay_u64(&mind_fdc_timer, 200 * TIMER_USEC);
     }
@@ -803,24 +824,35 @@ mind_fdc_raise(UNUSED(void *priv))
         i8018x_pcb_icu_int(mind_pcb, 0, 1);
 }
 
-/* 8050h: drive select, motor and the reset pulse, in the board's own layout. */
+/* 8050h: drive select, motor and the reset pulse, in the board's own layout.
+   The 8272A has no DOR: the command byte names the drive, and 8050h only
+   picks which unit the select line reaches (bit 0), turns the motor on
+   (bit 1) and pulses the reset (bit 2).  Map them onto the PC-side DOR the
+   hosted controller listens to, keeping the select and the motor on the same
+   unit; the fdc takes its drive number from this DOR, so it has to agree with
+   the unit the command byte names. */
 static void
 mind_fdc_ctrl_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
 {
     uint8_t dor = 0x0c; /* enabled, out of reset */
 
-    if (val & 0x01)
-        dor |= 0x01; /* selected drive */
-
-    if (val & 0x02)
-        dor |= (uint8_t) (0x10 << (val & 1)); /* motor for that drive */
+    if (val & 0x01) {   /* the select line reaches drive 1 */
+        dor |= 0x01;    /* DOR: drive 1 selected */
+        dor |= 0x20;    /* its motor */
+    } else
+        dor |= 0x10;    /* drive 0's motor */
 
     /* The board's bit 2 is a reset pulse, the opposite sense of the PC's DOR
        bit.  A reset starts the controller over, and its own interrupt is what
-       the BIOS waits for, so the enable bit is dropped and raised again. */
+       the BIOS waits for: the 8272 raises INT as it comes out of reset, and
+       the BIOS polls the MCU's completion bit within a few instructions of the
+       pulse - sooner than the controller model's reset timer delivers the
+       interrupt callback - so the completion latch sets here. */
     if (val & 0x04) {
         mind_fdc_sched   = 0;
         mind_fdc_latched = 0;
+        mind_fdc_done    = 0;
+        mind_fdc_data_cmd  = 0;
 
         if (mind_pcb != NULL)
             i8018x_pcb_icu_int(mind_pcb, 0, 0);
@@ -846,6 +878,25 @@ mind_fdc_data_read(UNUSED(uint16_t port), UNUSED(void *priv))
 static void
 mind_fdc_data_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
 {
+    /* The first byte written while the command phase is idle names the
+       command.  Only the media commands end with a data result, so only they
+       set the controller's completion bit: the interrupt that ends a reset,
+       seek or recalibrate reads back as zero, which is how the BIOS's
+       interrupt handler tells those apart. */
+    if (!(fdc_read(0x03f4, mind_fdc) & 0x10)) {
+        switch (val & 0x1f) {
+            case 0x02: case 0x05: case 0x06: case 0x09: case 0x0a:
+            case 0x0c: case 0x0d: case 0x11: case 0x16: case 0x19:
+            case 0x1d:
+                mind_fdc_data_cmd = 1;
+                break;
+
+            default:
+                mind_fdc_data_cmd = 0;
+                break;
+        }
+    }
+
     fdc_write(0x03f5, val, mind_fdc);
 }
 
@@ -942,6 +993,11 @@ machine_mindset_init(const machine_t *model)
     if (bios_only || !ret)
         return ret;
 
+    /* The boot loader's probe read DMA's its sector into the EPROM window
+       (es = CS); the write falls off the EPROM exactly as it does on the
+       board, and the probe looks at the INT13 status alone, so the plain
+       read-only mapping answers for the whole run. */
+
     /* Sets up the DMA core the 80186 unit registers itself with below; the
        board itself has no separate 8237 or 8259. */
     machine_common_init(model);
@@ -1024,6 +1080,8 @@ machine_mindset_init(const machine_t *model)
     mind_fifo_reset(&mind_datafifo);
     mind_fdc_sched   = 0;
     mind_fdc_latched = 0;
+    mind_fdc_done    = 0;
+    mind_fdc_data_cmd  = 0;
     timer_add(&mind_fdc_timer, mind_fdc_raise, NULL, 0);
 
     mind_fdc = (fdc_t *) device_add(&fdc_hosted_nec_device);
