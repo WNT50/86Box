@@ -170,8 +170,11 @@ upi42_apply_pending(upi42_t *upi42)
     if (upi42->flags)
         upi42_update_port(upi42, 2);
 
-    if (upi42->i)
-        upi42->i_raise = 1;
+    /* INT is a level input: a host write raises the request whether or not the
+       firmware currently has interrupts enabled. A request that arrives inside
+       a DIS I/EN I critical section is taken as soon as EN I runs, rather than
+       being dropped and leaving the input buffer full forever. */
+    upi42->i_raise = 1;
 
     upi42->pend_cmd = 0;
     upi42_update_irq(upi42);
@@ -965,11 +968,12 @@ upi42_step(upi42_t *upi42)
 
     upi42->cycs = 0;
 
-    /* Trigger interrupt if requested. */
-    if (!upi42->irq_mask && (upi42->i_raise || upi42->tcnti_raise)) {
+    /* Trigger interrupt if requested.  The external request stays latched while
+       the firmware has interrupts disabled and is taken once EN I runs. */
+    if (!upi42->irq_mask && ((upi42->i_raise && upi42->i) || upi42->tcnti_raise)) {
         int vector;
 
-        if (upi42->i_raise) {
+        if (upi42->i_raise && upi42->i) {
             /* External interrupt. Higher priority than the timer interrupt. */
             upi42->i_raise = 0;
             vector         = 3;
@@ -980,9 +984,17 @@ upi42_step(upi42_t *upi42)
         }
         upi42->irq_mask = 1;
 
-        /* CALL_imm pushes pc + 2, so step back to push the interrupted pc. */
-        upi42->pc -= 2;
-        upi42_op_CALL_imm(upi42, (uint32_t) vector << 8);
+        /* Push the interrupted pc and its PSW nibble the way CALL does, then
+           take the vector.  Computing the frame here instead of stepping the pc
+           back and calling CALL_imm keeps the high byte right when the pc sits
+           on a 256-byte boundary (the firmware's main loop lives at 100h). */
+        uint8_t  sp = (upi42->psw & 0x07) << 1;
+        uint16_t pc = upi42->pc;
+
+        upi42->ram[8 + sp++] = (uint8_t) pc;
+        upi42->ram[8 + sp++] = (uint8_t) ((upi42->psw & 0xf0) | ((pc >> 8) & 0x07));
+        upi42->psw           = (uint8_t) ((upi42->psw & 0xf8) | (sp >> 1));
+        upi42->pc            = (upi42->dbf << 11) | (uint32_t) (vector & 0x00ff);
 
         /* Account for the base cycle like the normal path does. */
         upi42->cycs--;
@@ -1164,6 +1176,12 @@ uint8_t
 upi42_get_ram(upi42_t *upi42, uint8_t addr)
 {
     return upi42->ram[addr & upi42->rammask];
+}
+
+void
+upi42_set_ram(upi42_t *upi42, uint8_t addr, uint8_t val)
+{
+    upi42->ram[addr & upi42->rammask] = val;
 }
 
 void

@@ -617,8 +617,10 @@ mind_render(mindset_vid_t *vid)
        de-interleaved font at 2000h, one 256-character strip per glyph row.
        The CPU composes the screen in that plane, so the renderer scans it
        directly; each glyph row is doubled into the two fields like the
-       bitmap modes. */
-    if (vid->dispctrl & 0x1000) {
+       bitmap modes.  Both control bits are needed: the BIOS clears 4000h when
+       it drops the display back to a plain 2bpp bitmap (9300h), which keeps
+       1000h set. */
+    if ((vid->dispctrl & 0x5000) == 0x5000) {
         const uint8_t *font = vid->vram + 0x2000;
 
         for (int row = 0; row < 25; row++) {

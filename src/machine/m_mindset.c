@@ -38,6 +38,7 @@
 #include <86box/nvr.h>
 #include <86box/rom.h>
 #include <86box/plat_unused.h>
+#include <86box/upi42.h>
 
 /* Two 16 KB EPROMs on the 16-bit bus: U60 drives the even (low) byte lane
    and U59 the odd (high) lane, and the CPU sees them interleaved at F8000h. */
@@ -68,6 +69,44 @@ static mind_mailbox_t       mind_sys;
 static mind_mailbox_t       mind_snd;
 static uint8_t              mind_sys_sts; /* status byte the controller reports */
 static pc_timer_t           mind_rtc_timer;
+
+/* Releases the board's floppy-completion latch; the system controller reports
+   it as register 2 bit 0 through its T1 pin. */
+static void mind_fdc_complete_ack(void);
+
+/* The board's floppy-completion latch: set when the 8272 finishes an operation,
+   released once the BIOS has read it back.  The system controller samples it
+   on its T1 pin, and the firmware answers a read of register 2 with that pin
+   (0299h: bit1 of the command selects the T1 path), so this is the "controller
+   finished" bit the BIOS's floppy interrupt handler tests. */
+static int mind_fdc_latched;
+
+/* The real system controller: U17 runs the mailbox protocol itself, with the
+   register file living in its internal RAM (register N = RAM 20h+N, which the
+   firmware builds with an ADD A,#20 before every indexed access).  With the
+   firmware image in place the ports below feed the core, and mind_mcu stays
+   NULL when there is no dump so the static register file keeps answering. */
+#define MIND_SYSMCU_ROM      "roms/machines/mindset/mindset_u17_253002.bin"
+#define MIND_SYSMCU_ROM_SIZE 2048
+#define MIND_SYSMCU_RAM_OFF  0x20 /* register N lives at RAM 20h+N */
+#define MIND_SYSMCU_REG_BASE 0x82 /* the clock block, up to 88h */
+#define MIND_SYSMCU_REG_END  0x88
+#define MIND_SYSMCU_KBD_REG  0x8c
+
+static upi42_t *mind_mcu;
+static uint8_t  mind_mcu_rom[MIND_SYSMCU_ROM_SIZE];
+static uint64_t mind_mcu_tsc; /* emulated time the firmware has been run to */
+static uint32_t mind_mcu_acc; /* fractional machine cycles it is owed */
+
+/* The controller runs on its own crystal: the part MAME reports works out to
+   7159091 Hz / 15, or 477272.7 machine cycles per second.  The firmware is
+   advanced on demand rather than by a periodic timer: the BIOS polls the
+   mailbox within microseconds of posting a command, so a tick coarse enough
+   to be cheap makes the controller look slow to the BIOS, while one fine
+   enough to look right costs more than the emulation itself. */
+#define MIND_MCU_CYC_PER_US 21 /* 477272.7 cycles/s = 21/44 machine cycle per us */
+#define MIND_MCU_US_PER_CYC 44
+#define MIND_MCU_MAX_US     2000000 /* never run it more than two seconds at once */
 
 /* The keyboard scanner hands one byte at a time to the system controller,
    which flags it in the status byte until the BIOS has picked it up out of
@@ -140,6 +179,107 @@ mind_mcu_reset(void)
     mind_sys_sts = 0x00;
 }
 
+static int
+mind_sysmcu_load(void)
+{
+    FILE *fp = rom_fopen(MIND_SYSMCU_ROM, "rb");
+
+    if (fp == NULL)
+        return 0;
+
+    if (fread(mind_mcu_rom, 1, sizeof(mind_mcu_rom), fp) != sizeof(mind_mcu_rom)) {
+        fclose(fp);
+        return 0;
+    }
+
+    fclose(fp);
+    return 1;
+}
+
+/* T0 tells the firmware which source an external interrupt came from: the
+   firmware's 100h main loop and its 27Ah interrupt entry both branch on it,
+   running the keyboard matrix scanner (200h) while it is high and the host
+   mailbox (278h) while it is low.  The core comes out of reset with T0 high,
+   and nothing drives the pin on this board until the keyboard scanner is
+   modelled, so it is held low: the mailbox must be reachable, and the host
+   keyboard's bytes arrive through register 8Ch instead of the matrix. */
+static int
+mind_mcu_t0_in(UNUSED(void *priv))
+{
+    return 0;
+}
+
+/* T1 carries the board's floppy-completion latch.  The firmware answers a read
+   of register 2 with this pin (02A5h-02AAh), which is how the BIOS's floppy
+   interrupt handler learns that the controller finished the operation. */
+static int
+mind_mcu_t1_in(UNUSED(void *priv))
+{
+    return mind_fdc_latched;
+}
+
+/* The firmware's INT pin output feeds the board's INT3 line. */
+static void
+mind_mcu_irq_out(UNUSED(void *priv), int level)
+{
+    if (mind_pcb != NULL)
+        i8018x_pcb_icu_int(mind_pcb, 3, level);
+}
+
+static const upi42_hooks mind_mcu_hooks = {
+    .t0_in    = mind_mcu_t0_in, /* held low: external interrupts are mailbox ones */
+    .t1_in    = mind_mcu_t1_in, /* the board's floppy-completion latch */
+    .p1_in    = NULL,
+    .p2_in    = NULL,
+    .port_out = NULL,
+    .irq_out  = mind_mcu_irq_out
+};
+
+/* Run the firmware up to the current emulated time.  Every mailbox access and
+   the one-second tick call this, so the controller answers the moment the CPU
+   looks at it while the host only pays for the accesses that happen. */
+/* The firmware's reset fills its whole register file with 1s (048h-04Fh), which
+   clears the "a configuration is stored" flag the BIOS looks for in register
+   9Dh (RAM 3Dh, bit 5); without it the BIOS drops into its setup screen and
+   never boots.  Put the board's default configuration back whenever the flag
+   is clear - a configuration the user saved in setup sets the flag, so that one
+   survives (and the NVR file keeps it across restarts). */
+static void
+mind_mcu_ensure_config(void)
+{
+    if (upi42_get_ram(mind_mcu, (uint8_t) (MIND_SYSMCU_RAM_OFF + 0x9D)) & 0x20)
+        return;
+
+    upi42_set_ram(mind_mcu, (uint8_t) (MIND_SYSMCU_RAM_OFF + 0x9D), 0x34);
+    upi42_set_ram(mind_mcu, (uint8_t) (MIND_SYSMCU_RAM_OFF + 0x9E), 0x01);
+}
+
+static void
+mind_mcu_poll(void)
+{
+    uint64_t delta;
+    uint32_t cycles;
+
+    if (mind_mcu == NULL)
+        return;
+
+    delta = tsc - mind_mcu_tsc;
+    if (delta > MIND_MCU_MAX_US)
+        delta = MIND_MCU_MAX_US;
+
+    mind_mcu_tsc += delta;
+
+    mind_mcu_acc += (uint32_t) (delta * MIND_MCU_CYC_PER_US);
+    cycles = mind_mcu_acc / MIND_MCU_US_PER_CYC;
+    mind_mcu_acc %= MIND_MCU_US_PER_CYC;
+
+    if (cycles > 0) {
+        upi42_run(mind_mcu, cycles);
+
+        mind_mcu_ensure_config();
+    }
+}
+
 /* The clock lives in the controller's register file as plain binary:
    82h/83h/84h are the seconds, minutes and hours and 86h/87h/88h the day,
    month and year counted from 1900, so the BIOS's own 1980-01-01 00:00:00
@@ -181,11 +321,17 @@ mind_nvr_get_i64(const uint8_t *p)
 }
 
 /* Copy the register file into the NVR area and mark it dirty; the main
-   loop writes it out within a couple of seconds and on exit. */
+   loop writes it out within a couple of seconds and on exit.  With the
+   real firmware running, the register file lives in the core's RAM. */
 static void
 mind_nvr_snapshot(void)
 {
-    memcpy(&mind_nvr.regs[MIND_NVR_REGOFF], mind_sys.regs, sizeof(mind_sys.regs));
+    if (mind_mcu != NULL) {
+        for (int i = 0; i < 256; i++)
+            mind_nvr.regs[MIND_NVR_REGOFF + i] = upi42_get_ram(mind_mcu, (uint8_t) i);
+    } else
+        memcpy(&mind_nvr.regs[MIND_NVR_REGOFF], mind_sys.regs, sizeof(mind_sys.regs));
+
     memcpy(mind_nvr.regs, MIND_NVR_MAGIC, 4);
     mind_nvr_put_i64(&mind_nvr.regs[4], (int64_t) time(NULL));
 
@@ -194,18 +340,37 @@ mind_nvr_snapshot(void)
 
 /* Move the clock forward by one second, carrying through the calendar.
    The year wraps inside 1980-1999, the range the BIOS's own defaults and
-   MS-DOS 2.11 accept. */
+   MS-DOS 2.11 accept.  The fields live in the core's RAM with the firmware
+   running; the static file mirrors them so the HLE fallback and the BIOS's
+   word accesses keep working either way. */
+static uint8_t
+mind_clock_reg_get(uint8_t idx)
+{
+    if (mind_mcu != NULL)
+        return upi42_get_ram(mind_mcu, (uint8_t) (MIND_SYSMCU_RAM_OFF + idx));
+
+    return mind_sys.regs[idx];
+}
+
+static void
+mind_clock_reg_set(uint8_t idx, uint8_t val)
+{
+    mind_sys.regs[idx] = val;
+
+    if (mind_mcu != NULL)
+        upi42_set_ram(mind_mcu, (uint8_t) (MIND_SYSMCU_RAM_OFF + idx), val);
+}
+
 static void
 mind_clock_advance(int seconds)
 {
     static const uint8_t mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
-    uint8_t *r = mind_sys.regs;
-    int      sec = r[0x82];
-    int      min = r[0x83];
-    int      hr  = r[0x84];
-    int      day = r[0x86];
-    int      mon = r[0x87];
-    int      yr  = 1900 + r[0x88];
+    int      sec = mind_clock_reg_get(0x82);
+    int      min = mind_clock_reg_get(0x83);
+    int      hr  = mind_clock_reg_get(0x84);
+    int      day = mind_clock_reg_get(0x86);
+    int      mon = mind_clock_reg_get(0x87);
+    int      yr  = 1900 + mind_clock_reg_get(0x88);
 
     while (seconds-- > 0) {
         if (++sec < 60)
@@ -241,17 +406,21 @@ mind_clock_advance(int seconds)
             yr = 1980;
     }
 
-    r[0x82] = (uint8_t) sec;
-    r[0x83] = (uint8_t) min;
-    r[0x84] = (uint8_t) hr;
-    r[0x86] = (uint8_t) day;
-    r[0x87] = (uint8_t) mon;
-    r[0x88] = (uint8_t) (yr - 1900);
+    mind_clock_reg_set(0x82, (uint8_t) sec);
+    mind_clock_reg_set(0x83, (uint8_t) min);
+    mind_clock_reg_set(0x84, (uint8_t) hr);
+    mind_clock_reg_set(0x86, (uint8_t) day);
+    mind_clock_reg_set(0x87, (uint8_t) mon);
+    mind_clock_reg_set(0x88, (uint8_t) (yr - 1900));
 }
 
 static void
 mind_rtc_tick(void *priv)
 {
+    /* The firmware keeps its own clock chain from the timer interrupts it
+       takes, so it has to be run even while nothing touches the mailbox. */
+    mind_mcu_poll();
+
     mind_clock_advance(1);
     mind_nvr_snapshot();
 
@@ -276,7 +445,16 @@ mind_nvr_start(nvr_t *nvr)
     if (elapsed > (366 * 86400))
         elapsed = 366 * 86400;
 
-    memcpy(mind_sys.regs, &nvr->regs[MIND_NVR_REGOFF], sizeof(mind_sys.regs));
+    /* The firmware is not running yet at this point (the tick starts after
+       machine init), so writing the register file straight into the core's
+       RAM is safe; the firmware's own reset keeps 20h-3Fh and leaves the
+       clock block alone. */
+    if (mind_mcu != NULL) {
+        for (int i = 0; i < 256; i++)
+            upi42_set_ram(mind_mcu, (uint8_t) i, nvr->regs[MIND_NVR_REGOFF + i]);
+    } else
+        memcpy(mind_sys.regs, &nvr->regs[MIND_NVR_REGOFF], sizeof(mind_sys.regs));
+
     if (elapsed > 0)
         mind_clock_advance((int) elapsed);
 
@@ -297,6 +475,18 @@ mind_nvr_reset(nvr_t *nvr)
 static void
 mind_keyboard_deliver(uint8_t code)
 {
+    if (mind_mcu != NULL) {
+        /* The firmware reads the byte back through register 8Ch (RAM 0xACh)
+           when the BIOS asks; its own matrix scanner is not wired up yet, so
+           the injection rides on the register path and the INT3 line. */
+        upi42_set_ram(mind_mcu, (uint8_t) (MIND_SYSMCU_RAM_OFF + MIND_SYSMCU_KBD_REG), code);
+
+        if (mind_pcb != NULL)
+            i8018x_pcb_icu_int(mind_pcb, 3, 1);
+
+        return;
+    }
+
     mind_kbd_key   = code;
     mind_kbd_valid = 1;
     mind_kbd_ready = 1;
@@ -326,11 +516,19 @@ mind_keyboard_send(uint16_t val)
 }
 
 /* The controller answers at once; holding the busy bits up makes the BIOS's
-   timed waits fall through to their failure path and retry. */
+   timed waits fall through to their failure path and retry.  With the real
+   firmware the status byte is what it publishes through MOV STS,A. */
 static uint8_t
 mind_sys_status_read(UNUSED(uint16_t port), UNUSED(void *priv))
 {
-    uint8_t ret = mind_sys_sts;
+    uint8_t ret;
+
+    if (mind_mcu != NULL) {
+        mind_mcu_poll();
+        return upi42_master_read_status(mind_mcu);
+    }
+
+    ret = mind_sys_sts;
 
     /* Bit 5 tells the timer handler that a keyboard byte is waiting; it
        acknowledges with a 40h write and then issues int 9. */
@@ -343,6 +541,16 @@ mind_sys_status_read(UNUSED(uint16_t port), UNUSED(void *priv))
 static void
 mind_sys_index_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
 {
+    if (mind_mcu != NULL) {
+        /* The firmware latches every byte the host posts, one at a time.  Keep
+           the index too: the data read below needs to know which register the
+           BIOS is asking for. */
+        mind_mcu_poll();
+        upi42_master_write_cmd(mind_mcu, val);
+        mind_sys.idx = val;
+        return;
+    }
+
     /* 40h is the keyboard acknowledge: it only releases the status bit and the
        interrupt input, the byte stays in 8Ch until the handler reads it. */
     if (val == 0x40 && mind_kbd_ready) {
@@ -358,6 +566,20 @@ mind_sys_index_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
 static uint8_t
 mind_sys_data_read(UNUSED(uint16_t port), UNUSED(void *priv))
 {
+    if (mind_mcu != NULL) {
+        uint8_t ret;
+
+        mind_mcu_poll();
+        ret = upi42_master_read_data(mind_mcu);
+
+        /* Register 2 is the completion bit the firmware reports on T1, so the
+           read is also the acknowledgement that ends the floppy operation. */
+        if ((mind_sys.idx & 0x7f) == 0x02)
+            mind_fdc_complete_ack();
+
+        return ret;
+    }
+
     uint8_t ret;
 
     if ((mind_sys.idx == 0x8c) && mind_kbd_valid) {
@@ -385,8 +607,10 @@ mind_sys_data_read(UNUSED(uint16_t port), UNUSED(void *priv))
 
     /* The completion bit is a latch the BIOS expects to find set once per
        controller interrupt, so reading it clears it. */
-    if (mind_sys.idx == 0x02)
+    if (mind_sys.idx == 0x02) {
         mind_sys.regs[0x02] &= (uint8_t) ~0x01;
+        mind_fdc_complete_ack();
+    }
 
     return ret;
 }
@@ -394,6 +618,12 @@ mind_sys_data_read(UNUSED(uint16_t port), UNUSED(void *priv))
 static void
 mind_sys_data_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
 {
+    if (mind_mcu != NULL) {
+        mind_mcu_poll();
+        upi42_master_write_data(mind_mcu, val);
+        return;
+    }
+
     /* The BIOS writes a value twice; keeping the last one is what the firmware
        does too.  Bit 6 of the configuration byte is an input the firmware
        feeds from the board, so writing it changes nothing. */
@@ -478,7 +708,7 @@ static mind_fifo_t mind_datafifo;
 static fdc_t      *mind_fdc;
 static pc_timer_t  mind_fdc_timer;
 static int         mind_fdc_sched;   /* interrupt pending, waiting out its delay */
-static int         mind_fdc_latched; /* the line is held up until the BIOS acks */
+                                     /* mind_fdc_latched: see the top of the file */
 
 static void
 mind_fifo_reset(mind_fifo_t *q)
@@ -537,13 +767,18 @@ mind_fdc_drq(UNUSED(void *priv), UNUSED(int set))
 
 /* The BIOS's floppy interrupt handler asks the system MCU about register 2 and
    reads bit 0 as "the controller finished"; without it every interrupt is
-   taken for a failure and the boot gives up. */
+   taken for a failure and the boot gives up.  With the real firmware that bit
+   is the T1 pin, which mind_fdc_raise drives together with the ICU line; the
+   static register file keeps the written-in bit when there is no dump. */
 static void
 mind_fdc_irq(UNUSED(void *priv), int set)
 {
     if (set) {
         mind_fdc_sched = 1;
-        mind_sys.regs[0x02] |= 0x01;
+
+        if (mind_mcu == NULL)
+            mind_sys.regs[0x02] |= 0x01;
+
         timer_set_delay_u64(&mind_fdc_timer, 200 * TIMER_USEC);
     }
 }
@@ -637,15 +872,25 @@ mind_fdc_count_write(UNUSED(uint16_t port), uint16_t val, UNUSED(void *priv))
     mind_datafifo.left = val;
 }
 
+/* The BIOS has taken the completion: drop the latch and with it the ICU line.
+   Reading the ack port (805Ch) and reading register 2 both end the operation,
+   and the latch only reports once so the next interrupt is a real one. */
+static void
+mind_fdc_complete_ack(void)
+{
+    if (!mind_fdc_latched)
+        return;
+
+    mind_fdc_latched = 0;
+
+    if (mind_pcb != NULL)
+        i8018x_pcb_icu_int(mind_pcb, 0, 0);
+}
+
 static uint8_t
 mind_fdc_ack_read(UNUSED(uint16_t port), UNUSED(void *priv))
 {
-    if (mind_fdc_latched) {
-        mind_fdc_latched = 0;
-
-        if (mind_pcb != NULL)
-            i8018x_pcb_icu_int(mind_pcb, 0, 0);
-    }
+    mind_fdc_complete_ack();
 
     return 0x00;
 }
@@ -715,6 +960,29 @@ machine_mindset_init(const machine_t *model)
     /* Both controllers talk through an index port and a data port; the BIOS
        polls the status byte before every transfer. */
     mind_mcu_reset();
+
+    /* The real firmware, when its image is present, takes the mailbox over:
+       the ports above switch to the core, and the clock fields the BIOS reads
+       live in the core's RAM at 20h+N.  Seed those from the host clock the
+       same way mind_mcu_reset seeds the static file; the firmware's own reset
+       keeps 20h-3Fh and leaves the clock block alone.  Without the image
+       mind_mcu stays NULL and the static register file keeps answering. */
+    if (mind_sysmcu_load()) {
+        mind_mcu = upi42_create(UPI42_8049, mind_mcu_rom);
+
+        if (mind_mcu != NULL) {
+            upi42_attach(mind_mcu, &mind_mcu_hooks, NULL);
+            upi42_reset(mind_mcu);
+
+            for (int i = MIND_SYSMCU_REG_BASE; i <= MIND_SYSMCU_REG_END; i++)
+                upi42_set_ram(mind_mcu, (uint8_t) (MIND_SYSMCU_RAM_OFF + i), mind_sys.regs[i]);
+
+            /* From here on the firmware is run up to the current time on
+               every mailbox access. */
+            mind_mcu_tsc = tsc;
+            mind_mcu_acc = 0;
+        }
+    }
 
     /* The controller's register file is CMOS: load what was saved and let
        the clock pick up where it left off.  Without a file the defaults
