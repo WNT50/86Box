@@ -136,6 +136,28 @@ kbc_mindset_i8749_t0(void)
     return !!(kbc_mindset->p2 & 0x40);
 }
 
+/* Press or release a key on the matrix.  Rows and column bits follow the
+   board's wiring: rows 0-7 sit on P1.0-P1.7, rows 8-10 on P2.0-P2.2, and the
+   column bit is the BUS bit (or 0x100 for the T1 column).  Matrix bits idle
+   high; a pressed key pulls its column low while its row is selected. */
+int
+kbc_mind_mcs48_key(int row, uint16_t bit, int pressed)
+{
+    kbc_mindset_t *dev = kbc_mindset;
+
+    if ((dev == NULL) || (row < 0) || (row >= KBC_MINDSET_ROWS) || !(bit & KBC_MINDSET_ROW_IDLE))
+        return 0;
+
+    if (pressed)
+        dev->matrix[row] &= (uint16_t) ~bit;
+    else
+        dev->matrix[row] |= bit;
+
+    kbc_mindset_update_bus(dev);
+
+    return 1;
+}
+
 /* Advance the scanner by the time the system controller has just spent: its
    T0 input is sampled on every instruction, so the two cores have to share
    one emulated timeline.  The scanner runs only once the whole cycles it is

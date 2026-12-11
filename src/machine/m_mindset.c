@@ -61,6 +61,7 @@ extern void mindset_video_set_irq(void (*cb)(void *priv, int line, int level), v
 extern const device_t kbc_mindset_i8749_device;
 extern int            kbc_mindset_i8749_t0(void);
 extern void           kbc_mindset_i8749_advance(uint32_t cycles);
+extern int            kbc_mind_mcs48_key(int row, uint16_t bit, int pressed);
 
 /* The system controller keeps a 256-byte register file that the BIOS reaches
    through an index port and a data port; the sound controller is wired the
@@ -528,14 +529,13 @@ mind_nvr_reset(nvr_t *nvr)
     memset(nvr->regs, 0x00, nvr->size);
 }
 
-/* The keyboard's own 8749 is bypassed: the host keyboard's bytes are answered
-   out of register 8Ch by the emulation and flagged in the status byte, with or
-   without the controller firmware.  The byte is not something the firmware
-   knows about - nothing feeds it the 8749's link, so its own scanner never runs
-   and it never raises bit 5 - so the register and the flag are ours.  The BIOS
-   is signalled over INT3 (type 15, vector 0Fh, whose handler is the poll
-   routine at F800:14D0), which acknowledges bit 5 with a 40h write and then
-   issues int 9, and the int 9 handler reads register 8Ch for the byte. */
+/* Register 8Ch is only answered by the emulation when the keyboard scanner's
+   own firmware is not in the loop (its image missing, so nothing drives the
+   wire and its scanner never runs).  The BIOS is signalled over INT3 (type
+   15, vector 0Fh, whose handler is the poll routine at F800:14D0), which
+   acknowledges bit 5 with a 40h write and then issues int 9, and the int 9
+   handler reads register 8Ch for the byte.  With the firmware running, the
+   scanner produces the bytes and raises the same status bit itself. */
 static void
 mind_keyboard_deliver(uint8_t code)
 {
@@ -580,13 +580,115 @@ mind_kbd_take(void)
     }
 }
 
+/* The board's key matrix in XT scan code order: the index is the make code
+   the keyboard layer sends, the value the matrix position as row<<8|BUS bit
+   (bit 0x100 is the T1 column).  The layout follows the board's 84 keys, so
+   keys the real keyboard does not have (the numpad, F11/F12) map nowhere and
+   are ignored. */
+static const uint16_t mind_key_matrix[0x54] = {
+    [0x01] = (1 << 8) | 0x040, /* Esc */
+    [0x02] = (1 << 8) | 0x080, /* 1 */
+    [0x03] = (0 << 8) | 0x001, /* 2 */
+    [0x04] = (0 << 8) | 0x002, /* 3 */
+    [0x05] = (0 << 8) | 0x004, /* 4 */
+    [0x06] = (0 << 8) | 0x008, /* 5 */
+    [0x07] = (0 << 8) | 0x010, /* 6 */
+    [0x08] = (0 << 8) | 0x020, /* 7 */
+    [0x09] = (0 << 8) | 0x040, /* 8 */
+    [0x0a] = (0 << 8) | 0x080, /* 9 */
+    [0x0b] = (3 << 8) | 0x001, /* 0 */
+    [0x0c] = (3 << 8) | 0x002, /* - */
+    [0x0d] = (3 << 8) | 0x004, /* = */
+    [0x0e] = (5 << 8) | 0x020, /* Backspace */
+    [0x0f] = (4 << 8) | 0x001, /* Tab */
+    [0x10] = (4 << 8) | 0x002, /* Q */
+    [0x11] = (4 << 8) | 0x004, /* W */
+    [0x12] = (4 << 8) | 0x008, /* E */
+    [0x13] = (4 << 8) | 0x010, /* R */
+    [0x14] = (4 << 8) | 0x020, /* T */
+    [0x15] = (4 << 8) | 0x040, /* Y */
+    [0x16] = (4 << 8) | 0x080, /* U */
+    [0x17] = (5 << 8) | 0x001, /* I */
+    [0x18] = (5 << 8) | 0x002, /* O */
+    [0x19] = (5 << 8) | 0x004, /* P */
+    [0x1a] = (5 << 8) | 0x008, /* [ */
+    [0x1b] = (5 << 8) | 0x010, /* ] */
+    [0x1c] = (7 << 8) | 0x020, /* Return */
+    [0x1d] = (6 << 8) | 0x002, /* Ctrl */
+    [0x1e] = (6 << 8) | 0x004, /* A */
+    [0x1f] = (6 << 8) | 0x008, /* S */
+    [0x20] = (6 << 8) | 0x010, /* D */
+    [0x21] = (6 << 8) | 0x020, /* F */
+    [0x22] = (6 << 8) | 0x040, /* G */
+    [0x23] = (6 << 8) | 0x080, /* H */
+    [0x24] = (7 << 8) | 0x001, /* J */
+    [0x25] = (7 << 8) | 0x002, /* K */
+    [0x26] = (7 << 8) | 0x004, /* L */
+    [0x27] = (7 << 8) | 0x008, /* ; */
+    [0x28] = (7 << 8) | 0x010, /* ' */
+    [0x29] = (3 << 8) | 0x008, /* ` */
+    [0x2a] = (8 << 8) | 0x004, /* Left Shift */
+    [0x2b] = (3 << 8) | 0x010, /* \ */
+    [0x2c] = (8 << 8) | 0x008, /* Z */
+    [0x2d] = (8 << 8) | 0x010, /* X */
+    [0x2e] = (8 << 8) | 0x020, /* C */
+    [0x2f] = (8 << 8) | 0x040, /* V */
+    [0x30] = (8 << 8) | 0x080, /* B */
+    [0x31] = (9 << 8) | 0x001, /* N */
+    [0x32] = (9 << 8) | 0x002, /* M */
+    [0x33] = (9 << 8) | 0x004, /* , */
+    [0x34] = (9 << 8) | 0x008, /* . */
+    [0x35] = (9 << 8) | 0x010, /* / */
+    [0x36] = (9 << 8) | 0x020, /* Right Shift */
+    [0x37] = (9 << 8) | 0x040, /* Prt Scn */
+    [0x38] = (8 << 8) | 0x002, /* Alt */
+    [0x39] = (10 << 8) | 0x004, /* Space */
+    [0x3a] = (5 << 8) | 0x100, /* Caps Lock */
+    [0x3b] = (2 << 8) | 0x001, /* F1 */
+    [0x3c] = (2 << 8) | 0x002, /* F2 */
+    [0x3d] = (2 << 8) | 0x004, /* F3 */
+    [0x3e] = (2 << 8) | 0x008, /* F4 */
+    [0x3f] = (2 << 8) | 0x010, /* F5 */
+    [0x40] = (2 << 8) | 0x020, /* F6 */
+    [0x41] = (2 << 8) | 0x040, /* F7 */
+    [0x42] = (2 << 8) | 0x080, /* F8 */
+    [0x43] = (1 << 8) | 0x001, /* F9 */
+    [0x44] = (1 << 8) | 0x002, /* F10 */
+    [0x46] = (9 << 8) | 0x100, /* Scr Lock */
+    [0x47] = (7 << 8) | 0x040, /* Home */
+    [0x48] = (7 << 8) | 0x080, /* Up */
+    [0x49] = (3 << 8) | 0x040, /* Pg Up */
+    [0x4b] = (9 << 8) | 0x080, /* Left */
+    [0x4d] = (10 << 8) | 0x002, /* Right */
+    [0x4f] = (8 << 8) | 0x001, /* End */
+    [0x50] = (10 << 8) | 0x001, /* Down */
+    [0x51] = (5 << 8) | 0x080, /* Pg Dn */
+    [0x52] = (3 << 8) | 0x020, /* Insert */
+    [0x53] = (5 << 8) | 0x040, /* Del */
+};
+
 static void
 mind_keyboard_send(uint16_t val)
 {
-    /* E0-prefixed (0x1xx) keys have no Mindset scan code. */
-    if ((val & 0xff00) != 0x0000)
+    /* 0x100/0x101 are the keyboard layer's fake-shift markers: the board has
+       no numpad, so no key needs them. */
+    if (val >= 0x100)
         return;
 
+    /* With the scanner's firmware running, the host keyboard presses and
+       releases keys on the matrix and the 8749 does the rest: scanning,
+       debouncing, repeating and shifting the code to the controller.  Keys
+       the real keyboard does not have are dead, the way the board is.  When
+       the device answers, the matrix path is the whole story. */
+    if ((val & 0x7f) < 0x54) {
+        uint16_t key = mind_key_matrix[val & 0x7f];
+
+        if (key && kbc_mind_mcs48_key(key >> 8, key & 0x1ff, !(val & 0x80)))
+            return;
+    }
+
+    /* Fallback without the keyboard image: answer the bytes out of register
+       8Ch ourselves. */
     if (mind_kbd_valid) {
         if (mind_kbd_qcount < (int) sizeof(mind_kbd_queue)) {
             mind_kbd_queue[mind_kbd_qtail] = (uint8_t) (val & 0xff);
