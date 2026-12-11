@@ -622,10 +622,13 @@ mind_render(mindset_vid_t *vid)
        bitmap modes.  A cell covers 16 pixels, not 8: the plane holds forty
        cells per row (eighty bytes) and the picture is 640 wide, so the glyph
        is doubled across, which is what puts the whole 40-column line on
-       screen.  Both control bits are needed: the BIOS clears 4000h when it
-       drops the display back to a plain 2bpp bitmap (9300h), which keeps
-       1000h set. */
-    if ((vid->dispctrl & 0x5000) == 0x5000) {
+       screen.  All three control bits are needed: 1000h alone stays set for
+       the plain 2bpp bitmap (9300h), and 4000h alone rides along with the
+       1bpp bitmap the BIOS composes 80-column text in (0xD200h, 640 wide by
+       200 lines, doubled into the two fields), which the bitmap path below
+       draws.  The character generator itself is selected by 0100h, the
+       double-width bit. */
+    if ((vid->dispctrl & 0x5100) == 0x5100) {
         const uint8_t *font = vid->vram + 0x2000;
 
         for (int row = 0; row < 25; row++) {
