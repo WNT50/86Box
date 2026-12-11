@@ -117,7 +117,19 @@ static int      mind_mcu_p27; /* P2.7: the firmware drives INT3 low to signal */
    enough to look right costs more than the emulation itself. */
 #define MIND_MCU_CYC_PER_US 21 /* 477272.7 cycles/s = 21/44 machine cycle per us */
 #define MIND_MCU_US_PER_CYC 44
-#define MIND_MCU_MAX_US     2000000 /* never run it more than two seconds at once */
+
+/* One advancement slice.  The keyboard scanner delivers its bytes 4 ms
+   apart, and the BIOS has to run its INT3 -> int 9 -> register 8Ch chain
+   between two of them; the controller's byte register is a single byte that
+   the next frame overwrites.  Advancing the controller pair at most one
+   slice per call, with a timer carrying on the rest on the emulated clock,
+   keeps those gaps real for the host instead of handing it a burst of bytes
+   that overwrite each other. */
+#define MIND_MCU_SLICE_US 500
+
+/* The pair is advanced from mailbox accesses, the one-second tick and this
+   timer, whichever sees emulated time pass first. */
+static pc_timer_t mind_mcu_timer;
 
 /* The keyboard scanner hands one byte at a time to the system controller,
    which flags it in the status byte until the BIOS has picked it up out of
@@ -310,8 +322,8 @@ mind_mcu_poll(void)
         return;
 
     delta = tsc - mind_mcu_tsc;
-    if (delta > MIND_MCU_MAX_US)
-        delta = MIND_MCU_MAX_US;
+    if (delta > MIND_MCU_SLICE_US)
+        delta = MIND_MCU_SLICE_US;
 
     mind_mcu_tsc += delta;
 
@@ -340,6 +352,18 @@ mind_mcu_poll(void)
 
         mind_mcu_ensure_config();
     }
+
+    /* Emulated time is still waiting: keep slicing from the timer. */
+    if (tsc - mind_mcu_tsc >= MIND_MCU_SLICE_US)
+        timer_set_delay_u64(&mind_mcu_timer, MIND_MCU_SLICE_US * TIMER_USEC);
+    else
+        timer_disable(&mind_mcu_timer);
+}
+
+static void
+mind_mcu_tick(UNUSED(void *priv))
+{
+    mind_mcu_poll();
 }
 
 /* The clock lives in the controller's register file as plain binary:
@@ -1247,6 +1271,7 @@ machine_mindset_init(const machine_t *model)
                   mind_fdc_data_read, NULL, NULL,
                   mind_fdc_data_write, NULL, NULL, NULL);
 
+    timer_add(&mind_mcu_timer, mind_mcu_tick, NULL, 0);
     timer_add(&mind_rtc_timer, mind_rtc_tick, NULL, 0);
     timer_set_delay_u64(&mind_rtc_timer, (uint64_t) TIMER_USEC * 1000000u);
 
