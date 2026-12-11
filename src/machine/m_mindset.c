@@ -302,6 +302,10 @@ static const upi42_hooks mind_mcu_hooks = {
    never boots.  Put the board's default configuration back whenever the flag
    is clear - a configuration the user saved in setup sets the flag, so that one
    survives (and the NVR file keeps it across restarts). */
+static int mind_clock_pending; /* seed the clock once the firmware has started */
+
+static void mind_clock_sync(void);
+
 static void
 mind_mcu_ensure_config(void)
 {
@@ -351,6 +355,11 @@ mind_mcu_poll(void)
         }
 
         mind_mcu_ensure_config();
+
+        if (mind_clock_pending) {
+            mind_clock_pending = 0;
+            mind_clock_sync();
+        }
     }
 
     /* Emulated time is still waiting: keep slicing from the timer. */
@@ -510,17 +519,80 @@ mind_rtc_tick(void *priv)
     mind_clock_advance(1);
     mind_nvr_snapshot();
 
+    /* Following the host's clock means correcting whatever the firmware or
+       the BIOS has put in the register file: the BIOS posts its own
+       1980-01-01 default on every boot. */
+    if (time_sync & TIME_SYNC_ENABLED)
+        mind_clock_sync();
+
     timer_set_delay_u64(&mind_rtc_timer, (uint64_t) TIMER_USEC * 1000000u);
+}
+
+/* The generic NVR path has already put the host clock into intclk, with the
+   UTC, fixed-year and year-offset options the settings page offers applied to
+   it (nvr_init calls nvr_time_sync when the machine asks for the host's
+   time).  Take it from there into the register file the BIOS reads, the way
+   the machines with a board clock of their own do. */
+static void
+mind_clock_sync(void)
+{
+    struct tm tm;
+    int       yr;
+
+    nvr_time_get(&tm);
+
+    /* The BIOS's own defaults and MS-DOS 2.11 only take 1980-1999. */
+    yr = tm.tm_year + 1900;
+    if (yr < 1980)
+        yr = 1980;
+    else if (yr > 1999)
+        yr = 1980 + ((yr - 1980) % 20);
+
+    mind_clock_reg_set(0x82, (uint8_t) tm.tm_sec);
+    mind_clock_reg_set(0x83, (uint8_t) tm.tm_min);
+    mind_clock_reg_set(0x84, (uint8_t) tm.tm_hour);
+    mind_clock_reg_set(0x86, (uint8_t) tm.tm_mday);
+    mind_clock_reg_set(0x87, (uint8_t) (tm.tm_mon + 1));
+    mind_clock_reg_set(0x88, (uint8_t) (yr - 1900));
+
+    /* The firmware counts the fields itself at internal RAM 03h/04h/05h and
+       writes the register file from them, so setting only the file would be
+       undone on its next pass. */
+    if (mind_mcu != NULL) {
+        upi42_set_ram(mind_mcu, 0x03, (uint8_t) tm.tm_sec);
+        upi42_set_ram(mind_mcu, 0x04, (uint8_t) tm.tm_min);
+        upi42_set_ram(mind_mcu, 0x05, (uint8_t) tm.tm_hour);
+    }
+
+    /* The clock now holds a real time, which is what the BIOS's date prompt
+       asks before it lets the machine boot. */
+    mind_clock_reg_set(0x85, 0x01);
 }
 
 /* The NVR file was saved without power ever being removed: put the whole
    register file back and run the clock forward over the time the machine
    was off, like the CMOS keeping count.  Beyond a year of darkness the
-   count is clipped; the calendar only cycles within 1980-1999 anyway. */
+   count is clipped; the calendar only cycles within 1980-1999 anyway.  When
+   the machine is set to follow the host's clock, that file says nothing about
+   the time and only the rest of the register file is worth restoring. */
 static void
 mind_nvr_start(nvr_t *nvr)
 {
     time_t elapsed;
+
+    if (time_sync & TIME_SYNC_ENABLED) {
+        if (memcmp(nvr->regs, MIND_NVR_MAGIC, 4) == 0) {
+            if (mind_mcu != NULL) {
+                for (int i = 0; i < 256; i++)
+                    upi42_set_ram(mind_mcu, (uint8_t) i, nvr->regs[MIND_NVR_REGOFF + i]);
+            } else
+                memcpy(mind_sys.regs, &nvr->regs[MIND_NVR_REGOFF], sizeof(mind_sys.regs));
+        }
+
+        mind_clock_pending = 1;
+
+        return;
+    }
 
     if (memcmp(nvr->regs, MIND_NVR_MAGIC, 4) != 0)
         return;
