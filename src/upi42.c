@@ -64,6 +64,9 @@ upi42_log(const char *fmt, ...)
 
 #define UPI42_REG(upi42, r, op) ((upi42->psw & 0x10) ? (upi42->ram[24 + ((r) &7)] op) : (upi42->ram[(r) &7] op))
 
+/* @R0/@R1 reach the RAM byte the pointer in the selected register bank holds. */
+#define UPI42_IND(upi42, r) (upi42->ram[((upi42->psw & 0x10) ? 0x18 : 0x00) + ((r) & 1)])
+
 /* P2 flag outputs driven by the UPI-42 buffer hardware when EN FLAGS is active. */
 #define UPI42_P2_OBF            0x10
 #define UPI42_P2_NIBF           0x20
@@ -214,14 +217,14 @@ upi42_op_MOV_Rr_A(upi42_t *upi42, uint32_t fetchdat)
 static int
 upi42_op_MOV_A_indRr(upi42_t *upi42, uint32_t fetchdat)
 {
-    upi42->a = upi42->ram[upi42->ram[fetchdat & 1] & upi42->rammask];
+    upi42->a = upi42->ram[UPI42_IND(upi42, fetchdat) & upi42->rammask];
     return 1;
 }
 
 static int
 upi42_op_MOV_indRr_A(upi42_t *upi42, uint32_t fetchdat)
 {
-    upi42->ram[upi42->ram[fetchdat & 1] & upi42->rammask] = upi42->a;
+    upi42->ram[UPI42_IND(upi42, fetchdat) & upi42->rammask] = upi42->a;
     return 1;
 }
 
@@ -236,7 +239,7 @@ upi42_op_MOV_Rr_imm(upi42_t *upi42, uint32_t fetchdat)
 static int
 upi42_op_MOV_indRr_imm(upi42_t *upi42, uint32_t fetchdat)
 {
-    upi42->ram[upi42->ram[fetchdat & 1] & upi42->rammask] = fetchdat >> 8;
+    upi42->ram[UPI42_IND(upi42, fetchdat) & upi42->rammask] = fetchdat >> 8;
     upi42->cycs--;
     return 2;
 }
@@ -313,7 +316,7 @@ static int
 upi42_op_XCH_A_indRr(upi42_t *upi42, uint32_t fetchdat)
 {
     uint8_t temp = upi42->a;
-    uint8_t addr = upi42->ram[fetchdat & 1] & upi42->rammask;
+    uint8_t addr = UPI42_IND(upi42, fetchdat) & upi42->rammask;
     upi42->a         = upi42->ram[addr];
     upi42->ram[addr] = temp;
     return 1;
@@ -323,7 +326,7 @@ static int
 upi42_op_XCHD_A_indRr(upi42_t *upi42, uint32_t fetchdat)
 {
     uint8_t temp = upi42->a;
-    uint8_t addr = upi42->ram[fetchdat & 1] & upi42->rammask;
+    uint8_t addr = UPI42_IND(upi42, fetchdat) & upi42->rammask;
     upi42->a         = (upi42->a & 0xf0) | (upi42->ram[addr] & 0x0f);
     upi42->ram[addr] = (upi42->ram[addr] & 0xf0) | (temp & 0x0f);
     return 1;
@@ -423,21 +426,21 @@ upi42_op_XRL_A_Rr(upi42_t *upi42, uint32_t fetchdat)
 static int
 upi42_op_ANL_A_indRr(upi42_t *upi42, uint32_t fetchdat)
 {
-    upi42->a &= upi42->ram[upi42->ram[fetchdat & 1] & upi42->rammask];
+    upi42->a &= upi42->ram[UPI42_IND(upi42, fetchdat) & upi42->rammask];
     return 1;
 }
 
 static int
 upi42_op_ORL_A_indRr(upi42_t *upi42, uint32_t fetchdat)
 {
-    upi42->a |= upi42->ram[upi42->ram[fetchdat & 1] & upi42->rammask];
+    upi42->a |= upi42->ram[UPI42_IND(upi42, fetchdat) & upi42->rammask];
     return 1;
 }
 
 static int
 upi42_op_XRL_A_indRr(upi42_t *upi42, uint32_t fetchdat)
 {
-    upi42->a ^= upi42->ram[upi42->ram[fetchdat & 1] & upi42->rammask];
+    upi42->a ^= upi42->ram[UPI42_IND(upi42, fetchdat) & upi42->rammask];
     return 1;
 }
 
@@ -556,7 +559,7 @@ upi42_op_INC_Rr(upi42_t *upi42, uint32_t fetchdat)
 static int
 upi42_op_INC_indRr(upi42_t *upi42, uint32_t fetchdat)
 {
-    upi42->ram[upi42->ram[fetchdat & 1] & upi42->rammask]++;
+    upi42->ram[UPI42_IND(upi42, fetchdat) & upi42->rammask]++;
     return 1;
 }
 
@@ -782,13 +785,6 @@ upi42_op_SEL_PMB1(upi42_t *upi42, UNUSED(uint32_t fetchdat))
 }
 
 static int
-upi42_op_SEL_RB0(upi42_t *upi42, UNUSED(uint32_t fetchdat))
-{
-    upi42->psw &= ~0x10;
-    return 1;
-}
-
-static int
 upi42_op_SEL_RB1(upi42_t *upi42, UNUSED(uint32_t fetchdat))
 {
     upi42->psw |= 0x10;
@@ -937,9 +933,9 @@ static int (*const ops_80c42[256])(upi42_t *upi42, uint32_t fetchdat) = {
     /* a8 */ upi42_op_MOV_Rr_A,     upi42_op_MOV_Rr_A,     upi42_op_MOV_Rr_A,     upi42_op_MOV_Rr_A,     upi42_op_MOV_Rr_A,     upi42_op_MOV_Rr_A,     upi42_op_MOV_Rr_A,     upi42_op_MOV_Rr_A,
     /* b0 */ upi42_op_MOV_indRr_imm,upi42_op_MOV_indRr_imm,upi42_op_JBb_imm,      upi42_op_JMPP_indA,    upi42_op_CALL_imm,     upi42_op_CPL_F1,       upi42_op_JF0_imm,      NULL,
     /* b8 */ upi42_op_MOV_Rr_imm,   upi42_op_MOV_Rr_imm,   upi42_op_MOV_Rr_imm,   upi42_op_MOV_Rr_imm,   upi42_op_MOV_Rr_imm,   upi42_op_MOV_Rr_imm,   upi42_op_MOV_Rr_imm,   upi42_op_MOV_Rr_imm,
-    /* c0 */ NULL,                  NULL,                  NULL,                  NULL,                  upi42_op_JMP_imm,      upi42_op_SEL_RB0,      upi42_op_JZ_imm,       upi42_op_MOV_A_PSW,
+    /* c0 */ NULL,                  NULL,                  NULL,                  NULL,                  upi42_op_JMP_imm,      upi42_op_SEL_RB1,      upi42_op_JZ_imm,       upi42_op_MOV_A_PSW,
     /* c8 */ upi42_op_DEC_Rr,       upi42_op_DEC_Rr,       upi42_op_DEC_Rr,       upi42_op_DEC_Rr,       upi42_op_DEC_Rr,       upi42_op_DEC_Rr,       upi42_op_DEC_Rr,       upi42_op_DEC_Rr,
-    /* d0 */ upi42_op_XRL_A_indRr,  upi42_op_XRL_A_indRr,  upi42_op_JBb_imm,      upi42_op_XRL_A_imm,    upi42_op_CALL_imm,     upi42_op_SEL_RB1,      upi42_op_JNIBF_imm,    upi42_op_MOV_PSW_A,
+    /* d0 */ upi42_op_XRL_A_indRr,  upi42_op_XRL_A_indRr,  upi42_op_JBb_imm,      upi42_op_XRL_A_imm,    upi42_op_CALL_imm,     upi42_op_SEL_PMB0,     upi42_op_JNIBF_imm,    upi42_op_MOV_PSW_A,
     /* d8 */ upi42_op_XRL_A_Rr,     upi42_op_XRL_A_Rr,     upi42_op_XRL_A_Rr,     upi42_op_XRL_A_Rr,     upi42_op_XRL_A_Rr,     upi42_op_XRL_A_Rr,     upi42_op_XRL_A_Rr,     upi42_op_XRL_A_Rr,
     /* e0 */ NULL,                  NULL,                  upi42_op_SUSPEND,      upi42_op_MOVP3_A_indA, upi42_op_JMP_imm,      upi42_op_EN_DMA,       upi42_op_JNC_imm,      upi42_op_RL_A,
     /* e8 */ upi42_op_DJNZ_Rr_imm,  upi42_op_DJNZ_Rr_imm,  upi42_op_DJNZ_Rr_imm,  upi42_op_DJNZ_Rr_imm,  upi42_op_DJNZ_Rr_imm,  upi42_op_DJNZ_Rr_imm,  upi42_op_DJNZ_Rr_imm,  upi42_op_DJNZ_Rr_imm,
