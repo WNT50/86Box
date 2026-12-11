@@ -100,6 +100,7 @@ static upi42_t *mind_mcu;
 static uint8_t  mind_mcu_rom[MIND_SYSMCU_ROM_SIZE];
 static uint64_t mind_mcu_tsc; /* emulated time the firmware has been run to */
 static uint32_t mind_mcu_acc; /* fractional machine cycles it is owed */
+static int      mind_mcu_irq; /* the firmware's INT pin, the other driver of INT3 */
 
 /* The controller runs on its own crystal: the part MAME reports works out to
    7159091 Hz / 15, or 477272.7 machine cycles per second.  The firmware is
@@ -221,12 +222,17 @@ mind_mcu_t1_in(UNUSED(void *priv))
     return mind_fdc_done;
 }
 
-/* The firmware's INT pin output feeds the board's INT3 line. */
+/* The firmware's INT pin output feeds the board's INT3 line.  A keyboard byte
+   waiting for the BIOS is a request of our own on the same line: the firmware
+   has no idea it is there, and it drops its own level as it retires its
+   interrupts, so the line has to stay up until the byte has been taken. */
 static void
 mind_mcu_irq_out(UNUSED(void *priv), int level)
 {
+    mind_mcu_irq = level;
+
     if (mind_pcb != NULL)
-        i8018x_pcb_icu_int(mind_pcb, 3, level);
+        i8018x_pcb_icu_int(mind_pcb, 3, level || mind_kbd_ready);
 }
 
 static const upi42_hooks mind_mcu_hooks = {
@@ -470,32 +476,59 @@ mind_nvr_reset(nvr_t *nvr)
     memset(nvr->regs, 0x00, nvr->size);
 }
 
-/* The keyboard's own 8749 is bypassed: the host keyboard's bytes are dropped
-   straight into the controller's register 8Ch and flagged in the status byte.
-   The system controller signals the CPU over INT3 (type 15, vector 0Fh, whose
-   handler is the poll routine at F800:14D0), which acknowledges bit 5 with a
-   40h write and then issues int 9. */
+/* The keyboard's own 8749 is bypassed: the host keyboard's bytes are answered
+   out of register 8Ch by the emulation and flagged in the status byte, with or
+   without the controller firmware.  The byte is not something the firmware
+   knows about - nothing feeds it the 8749's link, so its own scanner never runs
+   and it never raises bit 5 - so the register and the flag are ours.  The BIOS
+   is signalled over INT3 (type 15, vector 0Fh, whose handler is the poll
+   routine at F800:14D0), which acknowledges bit 5 with a 40h write and then
+   issues int 9, and the int 9 handler reads register 8Ch for the byte. */
 static void
 mind_keyboard_deliver(uint8_t code)
 {
-    if (mind_mcu != NULL) {
-        /* The firmware reads the byte back through register 8Ch (RAM 0xACh)
-           when the BIOS asks; its own matrix scanner is not wired up yet, so
-           the injection rides on the register path and the INT3 line. */
-        upi42_set_ram(mind_mcu, (uint8_t) (MIND_SYSMCU_RAM_OFF + MIND_SYSMCU_KBD_REG), code);
-
-        if (mind_pcb != NULL)
-            i8018x_pcb_icu_int(mind_pcb, 3, 1);
-
-        return;
-    }
-
     mind_kbd_key   = code;
     mind_kbd_valid = 1;
     mind_kbd_ready = 1;
 
     if (mind_pcb != NULL)
         i8018x_pcb_icu_int(mind_pcb, 3, 1);
+}
+
+/* 40h is the keyboard acknowledge: it releases the status bit and the
+   interrupt request, the byte stays in 8Ch until the handler reads it. */
+static void
+mind_kbd_ack(void)
+{
+    if (!mind_kbd_ready)
+        return;
+
+    mind_kbd_ready = 0;
+
+    /* The line is shared with the firmware's own INT pin, so it only drops
+       when that one is idle as well. */
+    if (mind_pcb != NULL)
+        i8018x_pcb_icu_int(mind_pcb, 3, mind_mcu_irq);
+}
+
+/* The byte has been taken: drop the status flag and the interrupt, then hand
+   anything typed while it was waiting to the controller. */
+static void
+mind_kbd_take(void)
+{
+    mind_kbd_valid = 0;
+    mind_kbd_ready = 0;
+
+    if (mind_pcb != NULL)
+        i8018x_pcb_icu_int(mind_pcb, 3, mind_mcu_irq);
+
+    if (mind_kbd_qcount > 0) {
+        uint8_t next = mind_kbd_queue[mind_kbd_qhead];
+
+        mind_kbd_qhead = (mind_kbd_qhead + 1) % (int) sizeof(mind_kbd_queue);
+        mind_kbd_qcount--;
+        mind_keyboard_deliver(next);
+    }
 }
 
 static void
@@ -528,13 +561,14 @@ mind_sys_status_read(UNUSED(uint16_t port), UNUSED(void *priv))
 
     if (mind_mcu != NULL) {
         mind_mcu_poll();
-        return upi42_master_read_status(mind_mcu);
-    }
-
-    ret = mind_sys_sts;
+        ret = upi42_master_read_status(mind_mcu);
+    } else
+        ret = mind_sys_sts;
 
     /* Bit 5 tells the timer handler that a keyboard byte is waiting; it
-       acknowledges with a 40h write and then issues int 9. */
+       acknowledges with a 40h write and then issues int 9.  The firmware
+       signals its own keyboard bytes on the same bit, but never sees the
+       host keyboard's one, so the flag is added here. */
     if (mind_kbd_ready)
         ret |= 0x20;
 
@@ -544,23 +578,17 @@ mind_sys_status_read(UNUSED(uint16_t port), UNUSED(void *priv))
 static void
 mind_sys_index_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
 {
+    /* 40h is the keyboard acknowledge: it only releases the status bit and the
+       interrupt input, the byte stays in 8Ch until the handler reads it. */
+    if (val == 0x40)
+        mind_kbd_ack();
+
     if (mind_mcu != NULL) {
         /* The firmware latches every byte the host posts, one at a time.  Keep
            the index too: the data read below needs to know which register the
            BIOS is asking for. */
         mind_mcu_poll();
         upi42_master_write_cmd(mind_mcu, val);
-        mind_sys.idx = val;
-        return;
-    }
-
-    /* 40h is the keyboard acknowledge: it only releases the status bit and the
-       interrupt input, the byte stays in 8Ch until the handler reads it. */
-    if (val == 0x40 && mind_kbd_ready) {
-        mind_kbd_ready = 0;
-
-        if (mind_pcb != NULL)
-            i8018x_pcb_icu_int(mind_pcb, 3, 0);
     }
 
     mind_sys.idx = val;
@@ -569,9 +597,9 @@ mind_sys_index_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
 static uint8_t
 mind_sys_data_read(UNUSED(uint16_t port), UNUSED(void *priv))
 {
-    if (mind_mcu != NULL) {
-        uint8_t ret;
+    uint8_t ret;
 
+    if (mind_mcu != NULL) {
         mind_mcu_poll();
         ret = upi42_master_read_data(mind_mcu);
 
@@ -584,28 +612,19 @@ mind_sys_data_read(UNUSED(uint16_t port), UNUSED(void *priv))
             mind_fdc_complete_ack();
         }
 
+        /* Register 8Ch is the host keyboard's byte, which the firmware does
+           not hold: answer it here, over whatever the mailbox returned. */
+        if ((mind_sys.idx == MIND_SYSMCU_KBD_REG) && mind_kbd_valid) {
+            ret = mind_kbd_key;
+            mind_kbd_take();
+        }
+
         return ret;
     }
 
-    uint8_t ret;
-
-    if ((mind_sys.idx == 0x8c) && mind_kbd_valid) {
+    if ((mind_sys.idx == MIND_SYSMCU_KBD_REG) && mind_kbd_valid) {
         ret = mind_kbd_key;
-
-        mind_kbd_valid = 0;
-        mind_kbd_ready = 0;
-
-        if (mind_pcb != NULL)
-            i8018x_pcb_icu_int(mind_pcb, 3, 0);
-
-        /* Anything typed while this byte was waiting goes out now. */
-        if (mind_kbd_qcount > 0) {
-            uint8_t next = mind_kbd_queue[mind_kbd_qhead];
-
-            mind_kbd_qhead = (mind_kbd_qhead + 1) % (int) sizeof(mind_kbd_queue);
-            mind_kbd_qcount--;
-            mind_keyboard_deliver(next);
-        }
+        mind_kbd_take();
 
         return ret;
     }
@@ -1055,9 +1074,10 @@ machine_mindset_init(const machine_t *model)
     mind_kbd_qhead = 0;
     mind_kbd_qtail = 0;
     mind_kbd_qcount = 0;
+    mind_mcu_irq   = 0;
 
-    /* The keyboard scanner is bypassed: the host's bytes go straight into the
-       controller's register file, in the XT scan code set the BIOS decodes. */
+    /* The keyboard scanner is bypassed: the host's bytes are answered out of
+       register 8Ch by the emulation, in the XT scan code set the BIOS decodes. */
     keyboard_set_table(scancode_xt);
     keyboard_send = mind_keyboard_send;
 
