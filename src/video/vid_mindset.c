@@ -40,10 +40,13 @@
 
 #define MIND_VRAM_SIZE   0x00008000
 #define MIND_VRAM_BASE   0x000b8000
-#define MIND_XSIZE       751   /* the raster the board actually produces */
-#define MIND_YSIZE       480
-#define MIND_FIELD_X     640   /* the picture inside it */
-#define MIND_FIELD_Y     400
+/* The window shows the active picture alone: 640 by 400, the largest mode the
+   GCP offers (Table 4-1 of the Software Developer's Guide).  The board puts
+   that picture inside a border on the raster and the SET SCREEN POSITION
+   command slides it around, but the border carries no picture data, so the
+   window is cropped to the picture and the position has nothing to move. */
+#define MIND_XSIZE       640
+#define MIND_YSIZE       400
 
 /* The GCP's command block, as the BIOS lays it out in system RAM. */
 #define MIND_GCP_STATUS  0xbfd74
@@ -442,7 +445,8 @@ static void
 mind_dispreg_write(mindset_vid_t *vid, uint16_t val)
 {
     switch (vid->dispctrl & 7) {
-        case 0:
+        case 0: /* screen position within the border: latched, no effect on a
+                   window that is cropped to the picture */
             vid->screenpos = val;
             break;
 
@@ -555,8 +559,8 @@ mind_dispctrl_write8(uint16_t port, uint8_t val, void *priv)
         vid->dispctrl = (uint16_t) ((vid->dispctrl & 0xff00) | val);
 }
 
-/* Two separate interrupt lines leave the display: the scan line compare at
-   line 398 pulls INT2 for a moment, while vertical blank holds INT1 as a
+/* Two separate interrupt lines leave the display: the scan-line compare pulls
+   INT2 for a moment late in the frame, while vertical blank holds INT1 as a
    level for the whole blanking period. */
 static void
 mind_vblank_end(void *priv)
@@ -603,8 +607,6 @@ mind_render(mindset_vid_t *vid)
 {
     bitmap_t *bitmap = vid->monitor->target_buffer;
     uint32_t  border = vid->palette[vid->borderidx];
-    int       dx     = ((vid->screenpos >> 8) & 15) * (MIND_XSIZE - MIND_FIELD_X) / 15;
-    int       dy     = ((vid->screenpos >> 12) & 15) * (MIND_YSIZE - MIND_FIELD_Y) / 15;
 
     for (int y = 0; y < MIND_YSIZE; y++) {
         uint32_t *p = bitmap->line[y];
@@ -613,30 +615,35 @@ mind_render(mindset_vid_t *vid)
             p[x] = border;
     }
 
-    /* Text mode: 80x25 cells of character|attribute in the first plane and a
+    /* Text mode: 40x25 cells of character|attribute in the first plane and a
        de-interleaved font at 2000h, one 256-character strip per glyph row.
        The CPU composes the screen in that plane, so the renderer scans it
        directly; each glyph row is doubled into the two fields like the
-       bitmap modes.  Both control bits are needed: the BIOS clears 4000h when
-       it drops the display back to a plain 2bpp bitmap (9300h), which keeps
+       bitmap modes.  A cell covers 16 pixels, not 8: the plane holds forty
+       cells per row (eighty bytes) and the picture is 640 wide, so the glyph
+       is doubled across, which is what puts the whole 40-column line on
+       screen.  Both control bits are needed: the BIOS clears 4000h when it
+       drops the display back to a plain 2bpp bitmap (9300h), which keeps
        1000h set. */
     if ((vid->dispctrl & 0x5000) == 0x5000) {
         const uint8_t *font = vid->vram + 0x2000;
 
         for (int row = 0; row < 25; row++) {
-            for (int col = 0; col < 80; col++) {
-                uint8_t cell = vid->vram[((row * 80) + col) * 2];
+            for (int col = 0; col < 40; col++) {
+                uint8_t cell = vid->vram[((row * 40) + col) * 2];
 
                 for (int line = 0; line < 8; line++) {
-                    uint8_t     bits = font[(line * 0x100) + cell];
-                    uint32_t   *p0   = &bitmap->line[2 * ((row * 8) + line) + dy][dx + (col * 8)];
-                    uint32_t   *p1   = &bitmap->line[2 * ((row * 8) + line) + 1 + dy][dx + (col * 8)];
+                    uint8_t   bits = font[(line * 0x100) + cell];
+                    uint32_t *p0   = &bitmap->line[2 * ((row * 8) + line)][col * 16];
+                    uint32_t *p1   = &bitmap->line[2 * ((row * 8) + line) + 1][col * 16];
 
                     for (int b = 0; b < 8; b++) {
                         uint32_t colour = vid->palette[(bits >> (7 - b)) & 1];
 
-                        p0[b] = colour;
-                        p1[b] = colour;
+                        p0[(2 * b)]     = colour;
+                        p0[(2 * b) + 1] = colour;
+                        p1[(2 * b)]     = colour;
+                        p1[(2 * b) + 1] = colour;
                     }
                 }
             }
@@ -676,8 +683,8 @@ mind_render(mindset_vid_t *vid)
 
         for (int row = 0; row < lines; row++) {
             const uint8_t *word = src;
-            uint32_t      *p0   = bitmap->line[inter ? (row + dy) : ((2 * row) + dy)];
-            uint32_t      *p1   = bitmap->line[inter ? (row + dy) : ((2 * row) + 1 + dy)];
+            uint32_t      *p0   = bitmap->line[inter ? row : (2 * row)];
+            uint32_t      *p1   = bitmap->line[inter ? row : ((2 * row) + 1)];
 
             for (int x = 0; x < width; x += per_word) {
                 uint16_t sv = sw16((uint16_t) (word[0] | (word[1] << 8)));
@@ -705,7 +712,12 @@ mind_render(mindset_vid_t *vid)
                     }
 
                     colour = vid->palette[index];
-                    at     = x + (doubled ? (2 * i) : i) + dx;
+                    /* A doubled source pixel covers two on screen, so the run
+                       the word writes is twice its pixel count: the address
+                       has to scale the whole position, not just the pixel
+                       inside the word, or consecutive words overwrite half of
+                       each other and the picture comes out half width. */
+                    at     = (x + i) * (doubled ? 2 : 1);
 
                     p0[at] = colour;
 
@@ -740,7 +752,7 @@ mind_render(mindset_vid_t *vid)
                 const uint8_t *src = base + (yy * 8192);
 
                 for (uint32_t y = yy; y < 200; y += 2) {
-                    uint32_t *dest = &bitmap->line[2 * y + field + dy][dx];
+                    uint32_t *dest = bitmap->line[2 * y + field];
 
                     for (uint32_t x = 0; x < 320; x += 8) {
                         uint16_t sv = sw16((uint16_t) (src[0] | (src[1] << 8)));
@@ -770,7 +782,7 @@ mind_render(mindset_vid_t *vid)
                 const uint8_t *src = base + (yy * 8192);
 
                 for (uint32_t y = yy; y < 200; y += 2) {
-                    uint32_t *dest = &bitmap->line[2 * y + field + dy][dx];
+                    uint32_t *dest = bitmap->line[2 * y + field];
 
                     for (uint32_t x = 0; x < 640; x += 16) {
                         uint16_t sv = sw16((uint16_t) (src[0] | (src[1] << 8)));
@@ -823,7 +835,7 @@ mind_poll(void *priv)
         vid->irq(vid->irq_priv, 1, 1);
         timer_set_delay_u64(&vid->vblank_timer, (uint64_t) (TIMER_USEC * 1400.0));
 
-        /* scan line 398: a short pulse, a little before the next frame */
+        /* the scan-line compare: a short pulse, a little before the next frame */
         timer_set_delay_u64(&vid->scan_timer, (uint64_t) (TIMER_USEC * 13800.0));
         vid->scan_timer.callback = mind_scan_raise;
     }
