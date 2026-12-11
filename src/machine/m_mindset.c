@@ -56,6 +56,12 @@
    two interrupt lines the 80186's ICU answers. */
 extern void mindset_video_set_irq(void (*cb)(void *priv, int line, int level), void *priv);
 
+/* The keyboard's 8749 scans the matrix and shifts its scan codes to the
+   system controller over a single wire: U5 P2.6 to U17 T0. */
+extern const device_t kbc_mindset_i8749_device;
+extern int            kbc_mindset_i8749_t0(void);
+extern void           kbc_mindset_i8749_advance(uint32_t cycles);
+
 /* The system controller keeps a 256-byte register file that the BIOS reaches
    through an index port and a data port; the sound controller is wired the
    same way.  The values below are what the firmware answers on the board. */
@@ -100,6 +106,7 @@ static uint8_t  mind_mcu_rom[MIND_SYSMCU_ROM_SIZE];
 static uint64_t mind_mcu_tsc; /* emulated time the firmware has been run to */
 static uint32_t mind_mcu_acc; /* fractional machine cycles it is owed */
 static int      mind_mcu_irq; /* the firmware's INT pin, the other driver of INT3 */
+static int      mind_mcu_p27; /* P2.7: the firmware drives INT3 low to signal */
 
 /* The controller runs on its own crystal: the part MAME reports works out to
    7159091 Hz / 15, or 477272.7 machine cycles per second.  The firmware is
@@ -198,17 +205,18 @@ mind_sysmcu_load(void)
     return 1;
 }
 
-/* T0 tells the firmware which source an external interrupt came from: the
-   firmware's 100h main loop and its 27Ah interrupt entry both branch on it,
-   running the keyboard matrix scanner (200h) while it is high and the host
-   mailbox (278h) while it is low.  The core comes out of reset with T0 high,
-   and nothing drives the pin on this board until the keyboard scanner is
-   modelled, so it is held low: the mailbox must be reachable, and the host
-   keyboard's bytes arrive through register 8Ch instead of the matrix. */
+/* T0 is the keyboard scanner's serial line: the keyboard's 8749 drives it
+   through P2.6, holding it low while it is idle and sending each byte as a
+   low start bit, eight data bits and an even parity stop bit.  The firmware's
+   100h main loop and its 27Ah interrupt entry both branch on the pin, running
+   the keyboard receiver (200h) while it is high and the host mailbox (278h)
+   while it is low.  Without the keyboard image the pin stays low, so the
+   mailbox is always reachable and the host keyboard path below answers
+   register 8Ch. */
 static int
 mind_mcu_t0_in(UNUSED(void *priv))
 {
-    return 0;
+    return kbc_mindset_i8749_t0();
 }
 
 /* T1 carries the controller's own completion latch.  The firmware answers a
@@ -220,6 +228,19 @@ mind_mcu_t1_in(UNUSED(void *priv))
     return mind_fdc_done;
 }
 
+/* The controller's INT3 output is P2.7, active low: the firmware clears it
+   when a byte is waiting for the host and sets it again once the host has
+   acknowledged.  A keyboard byte of our own and the firmware's INT pin are
+   requests on the same line, so they all feed the ICU level. */
+static void
+mind_mcu_update_int3(void)
+{
+    int level = mind_mcu_p27 || mind_mcu_irq || mind_kbd_ready;
+
+    if (mind_pcb != NULL)
+        i8018x_pcb_icu_int(mind_pcb, 3, level);
+}
+
 /* The firmware's INT pin output feeds the board's INT3 line.  A keyboard byte
    waiting for the BIOS is a request of our own on the same line: the firmware
    has no idea it is there, and it drops its own level as it retires its
@@ -228,21 +249,26 @@ static void
 mind_mcu_irq_out(UNUSED(void *priv), int level)
 {
     mind_mcu_irq = level;
-
-    if (mind_pcb != NULL)
-        i8018x_pcb_icu_int(mind_pcb, 3, level || mind_kbd_ready);
+    mind_mcu_update_int3();
 }
 
 /* The firmware's P2 carries the three front LEDs in bits 0-2 and the module
    sockets' mode in bit 6: low puts every socket's window into its ID mode,
-   high gives them back to the modules.  Bit 7 is the interrupt line and comes
-   out through irq_out instead.  The BIOS sets and clears it around its scan for
-   installed modules. */
+   high gives them back to the modules.  Bit 7 is the INT3 line, driven low
+   while the firmware has something for the host.  The BIOS sets and clears
+   bit 6 around its scan for installed modules. */
 static void
 mind_mcu_port_out(UNUSED(void *priv), int port, uint8_t val)
 {
-    if (port == 2)
-        mindset_snd_window_id(!(val & 0x40));
+    if (port != 2)
+        return;
+
+    mindset_snd_window_id(!(val & 0x40));
+
+    if (mind_mcu_p27 != !(val & 0x80)) {
+        mind_mcu_p27 = !(val & 0x80);
+        mind_mcu_update_int3();
+    }
 }
 
 static const upi42_hooks mind_mcu_hooks = {
@@ -293,7 +319,23 @@ mind_mcu_poll(void)
     mind_mcu_acc %= MIND_MCU_US_PER_CYC;
 
     if (cycles > 0) {
-        upi42_run(mind_mcu, cycles);
+        /* The keyboard scanner shares this timeline: its transmit line is
+           sampled by the controller on every instruction, so the scanner is
+           advanced by the same span after each step instead of running the
+           controller in one batch and freezing the wire for the whole gap. */
+        while (cycles > 0) {
+            int cost = upi42_step(mind_mcu);
+
+            if (cost <= 0)
+                break;
+
+            kbc_mindset_i8749_advance((uint32_t) cost);
+
+            if ((uint32_t) cost >= cycles)
+                break;
+
+            cycles -= (uint32_t) cost;
+        }
 
         mind_mcu_ensure_config();
     }
@@ -501,8 +543,7 @@ mind_keyboard_deliver(uint8_t code)
     mind_kbd_valid = 1;
     mind_kbd_ready = 1;
 
-    if (mind_pcb != NULL)
-        i8018x_pcb_icu_int(mind_pcb, 3, 1);
+    mind_mcu_update_int3();
 }
 
 /* 40h is the keyboard acknowledge: it releases the status bit and the
@@ -515,10 +556,9 @@ mind_kbd_ack(void)
 
     mind_kbd_ready = 0;
 
-    /* The line is shared with the firmware's own INT pin, so it only drops
-       when that one is idle as well. */
-    if (mind_pcb != NULL)
-        i8018x_pcb_icu_int(mind_pcb, 3, mind_mcu_irq);
+    /* The line is shared with the firmware's own INT3 output, so it only
+       drops when that one is idle as well. */
+    mind_mcu_update_int3();
 }
 
 /* The byte has been taken: drop the status flag and the interrupt, then hand
@@ -529,8 +569,7 @@ mind_kbd_take(void)
     mind_kbd_valid = 0;
     mind_kbd_ready = 0;
 
-    if (mind_pcb != NULL)
-        i8018x_pcb_icu_int(mind_pcb, 3, mind_mcu_irq);
+    mind_mcu_update_int3();
 
     if (mind_kbd_qcount > 0) {
         uint8_t next = mind_kbd_queue[mind_kbd_qhead];
@@ -1006,6 +1045,12 @@ machine_mindset_init(const machine_t *model)
        polls the status byte before every transfer. */
     mind_mcu_reset();
 
+    /* The keyboard's own 8749 scans the matrix and shifts its scan codes to
+       the system controller's T0 pin.  When its image is missing the device
+       is not created and T0 stays low, leaving the host keyboard path to
+       answer register 8Ch. */
+    device_add(&kbc_mindset_i8749_device);
+
     /* The real firmware, when its image is present, takes the mailbox over:
        the ports above switch to the core, and the clock fields the BIOS reads
        live in the core's RAM at 20h+N.  Seed those from the host clock the
@@ -1045,6 +1090,7 @@ machine_mindset_init(const machine_t *model)
     mind_kbd_qtail = 0;
     mind_kbd_qcount = 0;
     mind_mcu_irq   = 0;
+    mind_mcu_p27   = 0;
 
     /* The keyboard scanner is bypassed: the host's bytes are answered out of
        register 8Ch by the emulation, in the XT scan code set the BIOS decodes. */
