@@ -66,7 +66,6 @@ typedef struct {
 
 static struct i8018x_pcb_t *mind_pcb;
 static mind_mailbox_t       mind_sys;
-static mind_mailbox_t       mind_snd;
 static uint8_t              mind_sys_sts; /* status byte the controller reports */
 static pc_timer_t           mind_rtc_timer;
 
@@ -144,7 +143,6 @@ mind_mcu_reset(void)
     int        i;
 
     memset(&mind_sys, 0x00, sizeof(mind_sys));
-    memset(&mind_snd, 0x00, sizeof(mind_snd));
 
     mind_sys.regs[0x00] = 0xbf; /* POST control byte */
     mind_sys.regs[0x01] = 0x7b; /* configuration byte */
@@ -677,46 +675,6 @@ mind_sys_index_writew(uint16_t port, uint16_t val, void *priv)
     mind_sys_data_write(port + 1, (uint8_t) (val >> 8), priv);
 }
 
-/* The sound controller takes a two-byte command and never has to answer: the
-   BIOS polls its status and never reads a data byte back. */
-static uint8_t
-mind_snd_status_read(UNUSED(uint16_t port), UNUSED(void *priv))
-{
-    return 0x00;
-}
-
-static uint8_t
-mind_snd_data_read(UNUSED(uint16_t port), UNUSED(void *priv))
-{
-    return 0xff;
-}
-
-static void
-mind_snd_index_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
-{
-    mind_snd.idx = val;
-}
-
-static void
-mind_snd_data_write(UNUSED(uint16_t port), uint8_t val, UNUSED(void *priv))
-{
-    mind_snd.regs[mind_snd.idx] = val;
-}
-
-static uint16_t
-mind_snd_status_readw(uint16_t port, void *priv)
-{
-    return (uint16_t) (mind_snd_status_read(port, priv) |
-                       (mind_snd_data_read(port + 1, priv) << 8));
-}
-
-static void
-mind_snd_index_writew(uint16_t port, uint16_t val, void *priv)
-{
-    mind_snd_index_write(port, (uint8_t) (val & 0xff), priv);
-    mind_snd_data_write(port + 1, (uint8_t) (val >> 8), priv);
-}
-
 /* The 8272A hangs off the board's own ports: the CPU moves every byte through
    8054h and channel 1 of the 80186's DMA unit does the memory side.  The host
    side keeps a queue between the two and the terminal count the BIOS arms. */
@@ -1087,12 +1045,10 @@ machine_mindset_init(const machine_t *model)
     io_sethandler(0x8282, 0x0001,
                   mind_sys_status_read, mind_sys_status_readw, NULL,
                   mind_sys_index_write, mind_sys_index_writew, NULL, NULL);
-    io_sethandler(0x82a0, 0x0001,
-                  mind_snd_data_read, NULL, NULL,
-                  mind_snd_data_write, NULL, NULL, NULL);
-    io_sethandler(0x82a2, 0x0001,
-                  mind_snd_status_read, mind_snd_status_readw, NULL,
-                  mind_snd_index_write, mind_snd_index_writew, NULL, NULL);
+
+    /* The sound processor is a device of its own: its firmware owns the
+       mailbox at 82A0h/82A2h and the D/A converter behind it. */
+    device_add(&mindset_snd_device);
 
     /* The 8272A runs as a hosted controller: its PC-side port model is where
        the commands and results live, while the board's own ports below carry

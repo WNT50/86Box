@@ -1,0 +1,228 @@
+/*
+ * 86Box    A hypervisor and IBM PC system emulator that specializes in
+ *          running old operating systems and software designed for IBM
+ *          PC systems and compatibles from 1981 through fairly recent
+ *          system designs based on the PCI bus.
+ *
+ *          This file is part of the 86Box distribution.
+ *
+ *          Mindset Personal Computer sound processor.
+ *
+ *          U16 on the board is a 253006 sound processor, an 8042 with its own
+ *          firmware.  The CPU sets up a sound by posting a register number and
+ *          then a value through the mailbox at 82A2h/82A0h, and the firmware
+ *          runs the voice generators: P1 carries the sample it hands to the
+ *          board's D/A converter (idle at 80h) and P2 the volume it scales it
+ *          by (00h is silent, FFh the loudest).
+ *
+ * Authors: WNT50
+ *
+ *          Copyright 2026 WNT50.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define HAVE_STDARG_H
+#include <86box/86box.h>
+#include <86box/device.h>
+#include <86box/io.h>
+#include <86box/mem.h>
+#include <86box/plat_unused.h>
+#include <86box/rom.h>
+#include <86box/timer.h>
+#include <86box/upi42.h>
+
+#define MIND_SND_ROM      "roms/machines/mindset/mindset_u16_253006.bin"
+#define MIND_SND_ROM_SIZE 2048
+
+/* U16 runs from the board's 12 MHz crystal through a divide-by-two, so 6 MHz:
+   at fifteen clocks to the machine cycle that is 400000 cycles a second, or
+   two fifths of a cycle per microsecond.  The firmware is advanced on demand,
+   the way the system controller's is, because it has nothing to do while the
+   CPU is not talking to it. */
+#define MIND_SND_CYC_PER_US 2
+#define MIND_SND_US_PER_CYC 5
+#define MIND_SND_MAX_US     2000000
+
+typedef struct {
+    upi42_t *mcu;
+    uint8_t  rom[MIND_SND_ROM_SIZE];
+    uint64_t tsc; /* emulated time the firmware has been run to */
+    uint32_t acc; /* fractional machine cycles it is owed */
+    uint8_t  p1;  /* the sample the D/A converter is holding */
+    uint8_t  p2;  /* the volume it scales that sample by */
+} mindset_snd_t;
+
+static void
+mind_snd_poll(mindset_snd_t *snd)
+{
+    uint64_t delta;
+    uint32_t cycles;
+
+    if (snd->mcu == NULL)
+        return;
+
+    delta = tsc - snd->tsc;
+    if (delta > MIND_SND_MAX_US)
+        delta = MIND_SND_MAX_US;
+
+    snd->tsc += delta;
+
+    snd->acc += (uint32_t) (delta * MIND_SND_CYC_PER_US);
+    cycles = snd->acc / MIND_SND_US_PER_CYC;
+    snd->acc %= MIND_SND_US_PER_CYC;
+
+    if (cycles > 0)
+        upi42_run(snd->mcu, cycles);
+}
+
+/* P1 and P2 are the two halves of the D/A converter's input: the sample and
+   the volume that scales it. */
+static void
+mind_snd_port_out(void *priv, int port, uint8_t val)
+{
+    mindset_snd_t *snd = (mindset_snd_t *) priv;
+
+    if (port == 1)
+        snd->p1 = val;
+    else if (port == 2)
+        snd->p2 = val;
+}
+
+static const upi42_hooks mind_snd_hooks = {
+    .t0_in    = NULL,
+    .t1_in    = NULL,
+    .p1_in    = NULL,
+    .p2_in    = NULL,
+    .port_out = mind_snd_port_out,
+    .irq_out  = NULL
+};
+
+/* 82A2h is the mailbox: the status byte the host polls before each transfer,
+   and the register number of a write.  82A0h carries the value. */
+static uint8_t
+mind_snd_status_read(UNUSED(uint16_t port), void *priv)
+{
+    mindset_snd_t *snd = (mindset_snd_t *) priv;
+
+    mind_snd_poll(snd);
+
+    return upi42_master_read_status(snd->mcu);
+}
+
+static void
+mind_snd_cmd_write(UNUSED(uint16_t port), uint8_t val, void *priv)
+{
+    mindset_snd_t *snd = (mindset_snd_t *) priv;
+
+    mind_snd_poll(snd);
+    upi42_master_write_cmd(snd->mcu, val);
+}
+
+static uint8_t
+mind_snd_data_read(UNUSED(uint16_t port), void *priv)
+{
+    mindset_snd_t *snd = (mindset_snd_t *) priv;
+
+    mind_snd_poll(snd);
+
+    return upi42_master_read_data(snd->mcu);
+}
+
+static void
+mind_snd_data_write(UNUSED(uint16_t port), uint8_t val, void *priv)
+{
+    mindset_snd_t *snd = (mindset_snd_t *) priv;
+
+    mind_snd_poll(snd);
+    upi42_master_write_data(snd->mcu, val);
+}
+
+static void *
+mind_snd_init(UNUSED(const device_t *info))
+{
+    mindset_snd_t *snd;
+    FILE          *fp;
+
+    snd = (mindset_snd_t *) calloc(1, sizeof(mindset_snd_t));
+    if (snd == NULL)
+        return NULL;
+
+    fp = rom_fopen(MIND_SND_ROM, "rb");
+    if (fp == NULL) {
+        free(snd);
+        return NULL;
+    }
+
+    if (fread(snd->rom, 1, sizeof(snd->rom), fp) != sizeof(snd->rom)) {
+        fclose(fp);
+        free(snd);
+        return NULL;
+    }
+
+    fclose(fp);
+
+    snd->mcu = upi42_create(UPI42_8042, snd->rom);
+    if (snd->mcu == NULL) {
+        free(snd);
+        return NULL;
+    }
+
+    upi42_attach(snd->mcu, &mind_snd_hooks, snd);
+    upi42_reset(snd->mcu);
+
+    snd->tsc = tsc;
+    snd->acc = 0;
+    snd->p1  = 0x80; /* the converter idles at mid scale */
+    snd->p2  = 0x00; /* and the board comes up silent */
+
+    io_sethandler(0x82a0, 0x0001,
+                  mind_snd_data_read, NULL, NULL,
+                  mind_snd_data_write, NULL, NULL, snd);
+    io_sethandler(0x82a2, 0x0001,
+                  mind_snd_status_read, NULL, NULL,
+                  mind_snd_cmd_write, NULL, NULL, snd);
+
+    pclog("[MIND] sound: 253006 firmware at 82A0/82A2\n");
+
+    return snd;
+}
+
+static void
+mind_snd_close(void *priv)
+{
+    mindset_snd_t *snd = (mindset_snd_t *) priv;
+
+    if (snd->mcu != NULL)
+        upi42_close(snd->mcu);
+
+    free(snd);
+}
+
+static void
+mind_snd_reset(void *priv)
+{
+    mindset_snd_t *snd = (mindset_snd_t *) priv;
+
+    upi42_reset(snd->mcu);
+
+    snd->tsc = tsc;
+    snd->acc = 0;
+    snd->p1  = 0x80;
+    snd->p2  = 0x00;
+}
+
+const device_t mindset_snd_device = {
+    .name          = "Mindset Personal Computer Sound",
+    .internal_name = "mindset_snd",
+    .flags         = 0,
+    .local         = 0,
+    .init          = mind_snd_init,
+    .close         = mind_snd_close,
+    .reset         = mind_snd_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
