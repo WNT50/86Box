@@ -92,18 +92,6 @@ mind_display_irq(UNUSED(void *priv), int line, int level)
         i8018x_pcb_icu_int(mind_pcb, line, level);
 }
 
-static uint8_t
-mind_bcd(uint8_t val)
-{
-    return (uint8_t) (((val / 10) << 4) | (val % 10));
-}
-
-static uint8_t
-mind_unbcd(uint8_t val)
-{
-    return (uint8_t) (((val >> 4) * 10) + (val & 0x0f));
-}
-
 static void
 mind_mcu_reset(void)
 {
@@ -132,13 +120,13 @@ mind_mcu_reset(void)
     else if (yr > 1999)
         yr = 1980 + ((yr - 1980) % 20);
 
-    mind_sys.regs[0x82] = mind_bcd((uint8_t) tm->tm_sec);
-    mind_sys.regs[0x83] = mind_bcd((uint8_t) tm->tm_min);
-    mind_sys.regs[0x84] = mind_bcd((uint8_t) tm->tm_hour);
+    mind_sys.regs[0x82] = (uint8_t) tm->tm_sec;
+    mind_sys.regs[0x83] = (uint8_t) tm->tm_min;
+    mind_sys.regs[0x84] = (uint8_t) tm->tm_hour;
     mind_sys.regs[0x85] = 0x01; /* read and written by the BIOS, meaning unconfirmed */
-    mind_sys.regs[0x86] = mind_bcd((uint8_t) tm->tm_mday);
-    mind_sys.regs[0x87] = mind_bcd((uint8_t) (tm->tm_mon + 1));
-    mind_sys.regs[0x88] = mind_bcd((uint8_t) (yr - 1900));
+    mind_sys.regs[0x86] = (uint8_t) tm->tm_mday;
+    mind_sys.regs[0x87] = (uint8_t) (tm->tm_mon + 1);
+    mind_sys.regs[0x88] = (uint8_t) (yr - 1900);
 
     for (i = 0x89; i <= 0x8b; i++)
         mind_sys.regs[i] = 0x01;
@@ -152,12 +140,13 @@ mind_mcu_reset(void)
     mind_sys_sts = 0x00;
 }
 
-/* The clock lives in the controller's register file, all of it as BCD:
+/* The clock lives in the controller's register file as plain binary:
    82h/83h/84h are the seconds, minutes and hours and 86h/87h/88h the day,
-   month and year.  The BIOS reads the first three at F800:1322 and the
-   CLOCK$ driver packs them as seconds/minutes/hours for MS-DOS, and its
-   set path writes the date as 86h=day, 87h=month, 88h=year.  The firmware
-   counts the same fields at internal RAM 03h/04h/05h.
+   month and year counted from 1900, so the BIOS's own 1980-01-01 00:00:00
+   default is 01h, 01h, 50h.  The BIOS reads the first three at F800:1481
+   and the CLOCK$ driver passes them straight to MS-DOS, which prints what
+   the bytes hold; its set path writes the date back the same way.  The
+   firmware counts the same fields at internal RAM 03h/04h/05h.
 
    The register file is CMOS on the real board: it keeps the clock and the
    stored configuration for as long as the machine has power.  It is saved
@@ -211,12 +200,12 @@ mind_clock_advance(int seconds)
 {
     static const uint8_t mdays[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
     uint8_t *r = mind_sys.regs;
-    int      sec = mind_unbcd(r[0x82]);
-    int      min = mind_unbcd(r[0x83]);
-    int      hr  = mind_unbcd(r[0x84]);
-    int      day = mind_unbcd(r[0x86]);
-    int      mon = mind_unbcd(r[0x87]);
-    int      yr  = 1900 + mind_unbcd(r[0x88]);
+    int      sec = r[0x82];
+    int      min = r[0x83];
+    int      hr  = r[0x84];
+    int      day = r[0x86];
+    int      mon = r[0x87];
+    int      yr  = 1900 + r[0x88];
 
     while (seconds-- > 0) {
         if (++sec < 60)
@@ -252,12 +241,12 @@ mind_clock_advance(int seconds)
             yr = 1980;
     }
 
-    r[0x82] = mind_bcd((uint8_t) sec);
-    r[0x83] = mind_bcd((uint8_t) min);
-    r[0x84] = mind_bcd((uint8_t) hr);
-    r[0x86] = mind_bcd((uint8_t) day);
-    r[0x87] = mind_bcd((uint8_t) mon);
-    r[0x88] = mind_bcd((uint8_t) (yr - 1900));
+    r[0x82] = (uint8_t) sec;
+    r[0x83] = (uint8_t) min;
+    r[0x84] = (uint8_t) hr;
+    r[0x86] = (uint8_t) day;
+    r[0x87] = (uint8_t) mon;
+    r[0x88] = (uint8_t) (yr - 1900);
 }
 
 static void
