@@ -56,8 +56,12 @@
 /* 31.47 kHz (port 09A8h bit 0): the VGA-rate dot clock.  The GDCs' word
  * clocks are derived from it, so command execution speeds up with it. */
 #define PC98_DOT_CLOCK_31K_HZ 25175000u
-#define PC98_MAX_LINES        480u
-#define PC98_MAX_WIDTH        640u
+/* The PC-H98S runs its text GDC with the repeat bit set and AL=376, so its
+ * high-resolution text screen is 752 lines; its 40 display cycles of 28
+ * dots fill a 1120-dot line.  Size the frame buffer for that and keep the
+ * usual 640x400 well inside it. */
+#define PC98_MAX_LINES        800u
+#define PC98_MAX_WIDTH        1120u
 
 typedef struct pc98_86box_t pc98_86box_t;
 
@@ -1259,6 +1263,35 @@ pc98_graphics_rgb(const pc98_video_t *v, unsigned pen)
     return pc98_digital_rgb(pc98_video_digital_color(v, pen));
 }
 
+/* Width in dots of one text display cycle.
+ *
+ * A text cycle is 8 font dots on the normal boards, and the 16-dot
+ * character mode (video FF 2) doubles that.  The PC-H98S high-resolution
+ * text mode instead runs its GDC at 1.5 MHz, so a cycle lasts 28 dot
+ * clocks: 40 cycles then fill the 1120-dot line, and the ITF's timings
+ * give the text and graphics layers the same 1456-dot line period
+ * ((40 + 12) * 28 = (70 + 21) * 16). */
+static unsigned
+pc98_text_cycle_dots(const pc98_86box_t *d)
+{
+    unsigned dots = (d->ipl_h98s && (d->core.text_gdc.mode & 0x08u)) ? 28u : 8u;
+
+    if (d->core.video_ff[2])
+        dots <<= 1;
+    return dots;
+}
+
+/* Text VRAM the display should be scanned from.
+ *
+ * The PC-H98S keeps the high-resolution console in the E0000h window: while
+ * its ITF runs the mode-18h timing all of its output lands there, and the
+ * A0000h window stays empty. */
+static const uint16_t *
+pc98_text_ram(const pc98_86box_t *d, const upd7220_t *g)
+{
+    return (d->ipl_h98s && (g->mode & 0x08u)) ? d->ext_tvram : d->core.tvram;
+}
+
 static uint32_t
 pc98_font_offset(const pc98_video_t *v, uint16_t code,
                  unsigned line, unsigned right, unsigned lr)
@@ -1450,7 +1483,7 @@ pc98_render_graphics(pc98_86box_t *d, unsigned first, unsigned last)
 static void
 pc98_render_text_scanline(pc98_86box_t *d, const upd7220_t *g,
                           uint32_t base,
-                          unsigned pitch, unsigned widthmul,
+                          unsigned cols, unsigned widthmul, unsigned cell_dots,
                           unsigned lr, unsigned char_size,
                           unsigned sy, unsigned y,
                           int cursor_on, int blink_off)
@@ -1458,12 +1491,13 @@ pc98_render_text_scanline(pc98_86box_t *d, const upd7220_t *g,
     const unsigned ox             = d->layout.text_dx;
     const unsigned width          = d->layout.width;
     pc98_video_t *v              = &d->core;
+    const uint16_t *tvram        = pc98_text_ram(d, g);
     unsigned      last_underline = 0;
     uint16_t      last_pcg       = 0xffffu;
 
-    for (unsigned col = 0; col < pitch;) {
+    for (unsigned col = 0; col < cols;) {
         const uint32_t ta       = (base + col * widthmul) & 0x0fffu;
-        uint16_t       tw       = v->tvram[ta];
+        uint16_t       tw       = tvram[ta];
         uint8_t        lo       = (uint8_t) tw;
         uint8_t        hi       = (uint8_t) (tw >> 8);
         uint16_t       code     = lo;
@@ -1499,9 +1533,9 @@ pc98_render_text_scanline(pc98_86box_t *d, const upd7220_t *g,
             last_pcg = 0xffffu;
         }
 
-        for (unsigned half = 0; half < halves && col + half < pitch; half++) {
+        for (unsigned half = 0; half < halves && col + half < cols; half++) {
             uint32_t attr_addr    = ((ta + half) & 0x0fffu) | 0x1000u;
-            uint8_t  attr         = (uint8_t) v->tvram[attr_addr];
+            uint8_t  attr         = (uint8_t) tvram[attr_addr];
             unsigned color        = (attr >> 5) & 7u;
             unsigned reverse      = !!(attr & 0x04u);
             unsigned underline    = !!(attr & 0x08u);
@@ -1545,12 +1579,14 @@ pc98_render_text_scanline(pc98_86box_t *d, const upd7220_t *g,
             for (unsigned sx = 0; sx < 8u; sx++) {
                 if (!(bits & (0x80u >> sx)))
                     continue;
-                const unsigned x = ((col + half) * 8u + sx) * widthmul + ox;
-                if (x >= width)
-                    continue;
-                d->monitor->target_buffer->line[y][x] = pc98_digital_rgb(color);
-                if (widthmul == 2u && x + 1u < width)
-                    d->monitor->target_buffer->line[y][x + 1u] = pc98_digital_rgb(color);
+                /* One font dot spans cell_dots/8 screen dots: 1 normally, 2 in
+                 * the 16-dot character mode and 3.5 on the PC-H98S high-
+                 * resolution screen. */
+                const unsigned cell = col + half;
+                const unsigned x0   = cell * cell_dots + (sx * cell_dots) / 8u + ox;
+                const unsigned x1   = cell * cell_dots + ((sx + 1u) * cell_dots) / 8u + ox;
+                for (unsigned x = x0; x < x1 && x < width; x++)
+                    d->monitor->target_buffer->line[y][x] = pc98_digital_rgb(color);
             }
             last_underline = underline;
         }
@@ -1564,7 +1600,8 @@ pc98_render_text(pc98_86box_t *d, const upd7220_t *g,
 {
     const unsigned oy = d->layout.text_dy;
     pc98_video_t *v = &d->core;
-    unsigned      pitch, lr, widthmul, char_size;
+    unsigned      pitch, cols, lr, widthmul, char_size;
+    const unsigned cell_dots = pc98_text_cycle_dots(d);
     const int     cursor_on = pc98_cursor_phase(d, g);
     const int     blink_off = pc98_attribute_blink_off(d, g);
     unsigned      back_y    = 0;
@@ -1574,6 +1611,9 @@ pc98_render_text(pc98_86box_t *d, const upd7220_t *g,
     pitch = g->pitch ? g->pitch : 80u;
     if (pitch > 80u)
         pitch = 80u;
+    /* AW is the number of display cycles per line; the pitch can be longer
+     * (the PC-H98S scans 40 of its 80-column rows at 28 dots per cycle). */
+    cols = (g->aw && g->aw < pitch) ? g->aw : pitch;
     lr = g->lr ? g->lr : 16u;
     if (lr > 32u)
         lr = 32u;
@@ -1615,11 +1655,11 @@ pc98_render_text(pc98_86box_t *d, const upd7220_t *g,
             const unsigned source_line = (back_y % lr) + line + (in_scroll ? scroll : 0u);
             const uint32_t source_base = (area.sad + (source_line / lr) * pitch) & 0x0fffu;
 
-            pc98_render_text_scanline(d, g, source_base, pitch, widthmul,
+            pc98_render_text_scanline(d, g, source_base, cols, widthmul, cell_dots,
                                       lr, char_size, source_line % lr, y + oy,
                                       cursor_on, blink_off);
             if (doubled && (y + 1u) < last)
-                pc98_render_text_scanline(d, g, source_base, pitch, widthmul,
+                pc98_render_text_scanline(d, g, source_base, cols, widthmul, cell_dots,
                                           lr, char_size, source_line % lr, y + 1u,
                                           cursor_on, blink_off);
         }
@@ -1719,9 +1759,12 @@ pc98_render_lines(pc98_86box_t *d, unsigned first, unsigned last)
         if (last > layout->text_dy) {
             const unsigned tf = first > layout->text_dy ? first - layout->text_dy : 0u;
             unsigned       tl = last - layout->text_dy;
-            /* The text GDC blanks after its own active lines. */
-            if (layout->locked && tl > d->core.text_gdc.al)
-                tl = d->core.text_gdc.al;
+            /* The text GDC blanks after its own active lines, doubled when
+             * the repeat bit is set.  tl counts frame buffer rows. */
+            const unsigned text_lines = (unsigned) d->core.text_gdc.al
+                                      << (!!(d->core.text_gdc.mode & 0x08u));
+            if (layout->locked && tl > text_lines)
+                tl = text_lines;
             if (tl > tf)
                 pc98_render_text(d, &d->core.text_gdc, tf, tl);
         }
@@ -1773,9 +1816,17 @@ static int pc98_present_frame(pc98_86box_t *d);
 static unsigned
 pc98_gdc_clock_divisor(const pc98_86box_t *d, unsigned index)
 {
-    /* Text always uses the fast clock; graphics uses the physical SW2-8
-     * selection reported at PPI port 31h bit 7, not BIOS bookkeeping RAM. */
-    return !index || d->core.graph_clock_fast ? 4u : 8u;
+    /* Text always uses the fast clock, except for the PC-H98S high-resolution
+     * mode: there the GDC runs at 1.5 MHz so that one display cycle covers
+     * 28 dot clocks and 40 cycles fill the 1120-dot line (see
+     * pc98_text_cycle_dots()).  Graphics uses the physical SW2-8 selection
+     * reported at PPI port 31h bit 7, not BIOS bookkeeping RAM. */
+    if (!index) {
+        if (d->ipl_h98s && (d->core.text_gdc.mode & 0x08u))
+            return 14u;
+        return 4u;
+    }
+    return d->core.graph_clock_fast ? 4u : 8u;
 }
 
 static uint32_t
@@ -2014,8 +2065,10 @@ pc98_video_text_screen(uint8_t *chars, uint8_t *attrs, int max_cols, int max_row
     if (lr > 32u)
         lr = 32u;
     widthmul = v->video_ff[2] ? 2u : 1u;
-    /* Only the text GDC's own active lines hold text rows. */
-    nrows    = ((d->layout.locked && g->al) ? g->al : pc98_active_height(d)) / lr;
+    /* Only the text GDC's own active lines hold text rows.  Each field line
+     * fills two frame buffer rows when the repeat bit is set. */
+    nrows    = ((d->layout.locked && g->al) ? g->al
+                                            : (pc98_active_height(d) >> (!!(g->mode & 0x08u)))) / lr;
     if (pitch > (unsigned) max_cols)
         pitch = (unsigned) max_cols;
     if (nrows > (unsigned) max_rows)
@@ -2028,10 +2081,11 @@ pc98_video_text_screen(uint8_t *chars, uint8_t *attrs, int max_cols, int max_row
 
     upd7220_get_text_partition(g, 0, &area);
     for (unsigned r = 0; r < nrows; r++) {
-        const unsigned y = r * lr;
-        uint32_t       base;
-        uint8_t       *c = chars + (r * max_cols);
-        uint8_t       *a = attrs + (r * max_cols);
+        const unsigned  y     = r * lr;
+        const uint16_t *tvram = pc98_text_ram(d, g);
+        uint32_t        base;
+        uint8_t        *c = chars + (r * max_cols);
+        uint8_t        *a = attrs + (r * max_cols);
 
         /* The display area (scroll partition) this row starts in. */
         while ((y >= back_y + area.len) && (part < 3u)) {
@@ -2042,7 +2096,7 @@ pc98_video_text_screen(uint8_t *chars, uint8_t *attrs, int max_cols, int max_row
 
         for (unsigned col = 0; col < pitch;) {
             const uint32_t ta = (base + col * widthmul) & 0x0fffu;
-            const uint16_t tw = v->tvram[ta];
+            const uint16_t tw = tvram[ta];
             const uint8_t  lo = (uint8_t) tw;
             const uint8_t  hi = (uint8_t) (tw >> 8);
 
@@ -2050,7 +2104,7 @@ pc98_video_text_screen(uint8_t *chars, uint8_t *attrs, int max_cols, int max_row
                 *cur_row = (int) r;
                 *cur_col = (int) col;
             }
-            a[col] = (uint8_t) v->tvram[ta | 0x1000u];
+            a[col] = (uint8_t) tvram[ta | 0x1000u];
             if (!hi) {
                 c[col++] = lo;
                 continue;
@@ -2068,7 +2122,7 @@ pc98_video_text_screen(uint8_t *chars, uint8_t *attrs, int max_cols, int max_row
                     continue;
                 }
                 pc98_jis_to_sjis(j1, j2, &c[col], &c[col + 1u]);
-                a[col + 1u] = (uint8_t) v->tvram[((ta + 1u) & 0x0fffu) | 0x1000u];
+                a[col + 1u] = (uint8_t) tvram[((ta + 1u) & 0x0fffu) | 0x1000u];
                 col += 2u;
             }
         }
@@ -2122,8 +2176,10 @@ static unsigned
 pc98_unlocked_height(const pc98_86box_t *d)
 {
     unsigned h = 0u;
+    /* Text mode bit 3 makes every raster line of the field appear twice,
+     * so the text layer is twice as tall as AL (PC-H98S: 376 -> 752). */
     if (d->core.text_gdc.de && d->core.text_gdc.al)
-        h = d->core.text_gdc.al;
+        h = (unsigned) d->core.text_gdc.al << (!!(d->core.text_gdc.mode & 0x08u));
     if (d->core.graph_gdc.de && d->core.graph_gdc.al) {
         const unsigned interlace = ((d->core.graph_gdc.mode & 0x09u) == 0x09u) ? 1u : 0u;
         const unsigned gh        = (unsigned) d->core.graph_gdc.al << interlace;
@@ -2144,11 +2200,18 @@ pc98_update_layout(pc98_86box_t *d)
     const upd7220_t *g = &d->core.graph_gdc;
     pc98_layout_t   *l = &d->layout;
     uint16_t         total, active_start, active_end, vsync_start;
+    /* Dots per text display cycle: 8 normally, 16 in the 16-dot character
+     * mode and 28 on the PC-H98S high-resolution screen. */
+    const unsigned   cell_dots = pc98_text_cycle_dots(d);
 
     pc98_raster_limits(d, &total, &active_start, &active_end, &vsync_start);
     l->start           = active_start;
     l->end             = active_end;
-    l->width           = PC98_MAX_WIDTH;
+    /* AW counts display cycles of the text GDC; fall back to the 80-column
+     * default while the guest has not programmed it yet. */
+    l->width           = (unsigned) (t->aw ? t->aw : 80u) * cell_dots;
+    if (l->width > PC98_MAX_WIDTH)
+        l->width = PC98_MAX_WIDTH;
     l->height          = pc98_unlocked_height(d);
     l->active_start[0] = l->active_start[1] = active_start;
     l->active_end[0]   = l->active_end[1] = active_end;
@@ -2194,9 +2257,10 @@ pc98_update_layout(pc98_86box_t *d)
     const unsigned g_line = pc98_gdc_line_cycles(g);
     if (t->aw && g->aw && g_line && (t_line == g_line || t_line == 2u * g_line)) {
         const unsigned g_dots  = 8u * (t_line / g_line);
-        const unsigned t_left  = 8u * ((unsigned) t->hs + t->hbp);
+        const unsigned t_dots  = cell_dots;
+        const unsigned t_left  = t_dots * ((unsigned) t->hs + t->hbp);
         const unsigned g_left  = g_dots * ((unsigned) g->hs + g->hbp);
-        const unsigned t_right = t_left + 8u * t->aw;
+        const unsigned t_right = t_left + t_dots * t->aw;
         const unsigned g_right = g_left + g_dots * g->aw;
         const unsigned left    = t_left < g_left ? t_left : g_left;
         const unsigned right   = t_right > g_right ? t_right : g_right;
@@ -2215,7 +2279,7 @@ static uint64_t
 pc98_raster_phase_delay(pc98_86box_t *d, unsigned phase)
 {
     const upd7220_t *g       = &d->core.text_gdc;
-    unsigned         divisor = 4;
+    unsigned         divisor = pc98_gdc_clock_divisor(d, 0);
     if (!g->aw || !g->hfp || !g->hs || !g->hbp) {
         g       = &d->core.graph_gdc;
         divisor = pc98_gdc_clock_divisor(d, 1);
@@ -2417,8 +2481,12 @@ pc98_scan_tick(void *priv)
     /* Sample display memory as the beam enters each active line. Writes to
      * an already scanned row must not redraw that row at frame end. */
     if (!d->output_override && !(d->wab_regs[3] & 2) && d->raster_line >= layout->start && d->raster_line < layout->end && d->monitor->target_buffer) {
-        unsigned interlace = !!(d->core.graph_gdc.mode & 0x08u);
-        unsigned y         = (d->raster_line - layout->start) << interlace;
+        /* Graphics needs bit 0 as well (two-field interlace); the text GDC's
+         * repeat bit works on its own (see pc98_render_text()). */
+        const unsigned graph_doubled = ((d->core.graph_gdc.mode & 0x09u) == 0x09u);
+        const unsigned text_doubled  = !!(d->core.text_gdc.mode & 0x08u);
+        unsigned       interlace     = graph_doubled || text_doubled;
+        unsigned       y             = (d->raster_line - layout->start) << interlace;
         if (!y) {
             video_wait_for_buffer_monitor(d->monitor);
             memset(d->linear_rows, 0, sizeof(d->linear_rows));
@@ -2895,9 +2963,14 @@ pc98_init(const device_t *info)
                         h98s_shadow_wb, h98s_shadow_ww, h98s_shadow_wl,
                         NULL, MEM_MAPPING_EXTERNAL, d);
         mem_mapping_disable(&d->h98s_shadow_map);
-        /* The 640x400 layout puts the text VRAM at A0000h and RAM through
-         * EFFFFh; no window is mapped at E0000h-E4FFFh (the ITF reports
-         * MEMORY ERROR at E4004h otherwise). */
+        /* The high-resolution text timing keeps its console in the E0000h
+         * window, and the display scans it there.  It stays mapped for the
+         * whole session: the ITF also verifies that area as plain memory,
+         * which the 16 KiB store satisfies, and anything else answering
+         * there makes its POST report a memory error. */
+        mem_mapping_add(&d->tvram_hi_map, 0x000e0000, 0x4000,
+                        tvram_rb, tvram_rw, NULL, tvram_wb, tvram_ww, NULL,
+                        NULL, MEM_MAPPING_EXTERNAL, d);
         /* Experiment (takes priority over the A4000h CG window). */
         mem_mapping_add(&d->h98_cgram_map, 0x000a4000, 0x4000,
                         h98_cgram_rb, h98_cgram_rw, NULL, h98_cgram_wb, h98_cgram_ww, NULL,

@@ -445,6 +445,9 @@ typedef struct pc98_mb_t {
     uint8_t    nvram_off;
     uint8_t    nvram_mode;
     uint8_t    nvram_dirty;
+    /* PC-H98S 0431h display mode latch; its low two bits always read as the
+     * native H98S display, see pc98_h98s_disp_in(). */
+    uint8_t    h98s_disp_ctrl;
     /* PC-H98S SASI host (ports 80h/82h).  The ITF carries its own driver, so
      * this only needs the protocol core and a backing store - no board ROM. */
     pc98_sasi_t *sasi;
@@ -4518,6 +4521,44 @@ pc98_h98s_nmi_cause_in(uint16_t port, void *priv)
     return 0x00u;
 }
 
+/* PC-H98S display mode register (0431h).
+ *
+ * The ITF reset firmware writes 1 to this port, and the POST that follows
+ * reads bits 0-1 to pick the text timing table: zero selects the H98S native
+ * set (hcz8k[0060F], mode 18h, AL=376, CL=14 - the 1120x750 high-resolution
+ * screen), any other value the 640x400 set (hcz8k[00614]).  Those two bits
+ * therefore describe the display, not the last write, so the latch must not
+ * feed them back; a write of 1 at reset must still read as "native".
+ *
+ * Bit 2 is the CRT type strap, the machine's SW1-1 monitor setting: clear
+ * for the dedicated high-resolution monitor, set for one that also does the
+ * standard display.  With it set the ITF loads the configuration EEPROM and
+ * stays in 640x400; clear, it programs the 750-line timing.  The remaining
+ * bits read back from the latch; the ITF stores bit 2 in the configuration
+ * EEPROM (page 2), and the BIOS sets bit 7 with bit 0 when it switches
+ * displays (AH=DFh, hcz7k[0EB66]). */
+static uint8_t
+pc98_h98s_disp_in(uint16_t port, void *priv)
+{
+    const pc98_mb_t *d = (const pc98_mb_t *) priv;
+    (void) port;
+
+    /* Bit 2 is the CRT type strap and follows the machine's SW1-1 monitor
+     * setting: high-resolution selects the dedicated H98 display (clear). */
+    const uint8_t crt = machine_get_config_int("h98s_display") ? 0x00u : 0x04u;
+
+    return (uint8_t) ((d->h98s_disp_ctrl & 0xf8u) | crt);
+}
+
+static void
+pc98_h98s_disp_out(uint16_t port, uint8_t val, void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+    (void) port;
+
+    d->h98s_disp_ctrl = val;
+}
+
 static uint8_t
 pc98_h98s_sasi_in(uint16_t port, void *priv)
 {
@@ -4922,6 +4963,8 @@ pc98_install_io(pc98_mb_t *d)
     if (d->model != PC98_MODEL_VX)
         io_sethandler(0xf4, 1, pc98_dma_speed_in, NULL, NULL, pc98_dma_speed_out, NULL, NULL, d);
     if (d->h98s) {
+        io_sethandler(0x0431, 1, pc98_h98s_disp_in, NULL, NULL,
+                      pc98_h98s_disp_out, NULL, NULL, d);
         io_sethandler(0x0468, 1, pc98_memsw_in, pc98_memsw_inw, NULL,
                       pc98_memsw_out, pc98_memsw_outw, NULL, d);
         io_sethandler(0x046a, 1, NULL, NULL, NULL, pc98_memsw_ctrl_out, NULL, NULL, d);
@@ -5098,6 +5141,7 @@ pc98_mb_reset(void *priv)
      * takes the cold-boot path instead of trying to resume through a stack
      * that does not exist yet. */
     d->sys_port_c = PC98_SYS_C_RESET;
+    d->h98s_disp_ctrl = 0;
     d->rtc_ctrl     = 0;
     d->rtc_ext_mode = 0;
     d->cal_irq_ctrl = 0;
@@ -5327,6 +5371,13 @@ pc98_mb_init(const device_t *info)
      * ROM checksum, RAM test and boot device probing), clear goes straight to
      * the boot stages. */
     d->dsw1 = PC98_SW1_1 | PC98_SW1_3;
+    /* SW1-1 also tells the ITF which monitor is fitted: the dedicated H98
+     * high-resolution display reads back clear, a display that also does the
+     * standard screen reads back set.  Keep it in step with the machine's
+     * monitor setting; the ITF checks the strap before it runs its protected-
+     * mode test and reports PROTECTED MODE ERROR when the two disagree. */
+    if ((d->model == PC98_MODEL_H98S) && machine_get_config_int("h98s_display"))
+        d->dsw1 &= (uint8_t) ~PC98_SW1_1;
     d->dsw2 = 0xe3;
     if (((d->model == PC98_MODEL_VX) || (d->model == PC98_MODEL_H98S)) && machine_get_config_int("gdc_clock_fast"))
         d->dsw2 &= ~0x80u;
@@ -5372,7 +5423,10 @@ pc98_mb_init(const device_t *info)
 
     }
     if (d->h98s) {
-        mem_mapping_add(&d->h98s_e0000_map, 0xe0000u, 0x10000u,
+        /* E0000h-E3FFFh is the text VRAM window the video device owns (see
+         * tvram_hi_map); the rest of the block answers as RAM, which the ITF
+         * writes and verifies before it prints anything. */
+        mem_mapping_add(&d->h98s_e0000_map, 0xe4000u, 0xc000u,
                         pc98_h98s_e0000_read_b, pc98_h98s_e0000_read_w, pc98_h98s_e0000_read_l,
                         pc98_h98s_e0000_write_b, pc98_h98s_e0000_write_w, pc98_h98s_e0000_write_l,
                         NULL, MEM_MAPPING_EXTERNAL, d);
