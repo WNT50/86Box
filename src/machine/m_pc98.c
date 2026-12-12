@@ -448,6 +448,10 @@ typedef struct pc98_mb_t {
     /* PC-H98S 0431h display mode latch; its low two bits always read as the
      * native H98S display, see pc98_h98s_disp_in(). */
     uint8_t    h98s_disp_ctrl;
+    /* PC-H98S 0467h display-mode latch.  The ITF writes 02h there when it
+     * takes the high-resolution cold-boot branch, after which the CRTT strap
+     * (port 33h bit 3) reads clear for the rest of the boot. */
+    uint8_t    h98s_disp_mode;
     /* PC-H98S SASI host (ports 80h/82h).  The ITF carries its own driver, so
      * this only needs the protocol core and a backing store - no board ROM. */
     pc98_sasi_t *sasi;
@@ -1371,7 +1375,7 @@ pc98_ppi_read_cb(void *opaque, unsigned port)
         case 0: /* system */
             if (port == 0)
                 return d->dsw2;
-            if (port == 1)
+            if (port == 1) {
                 /* On the PC-H98, port 33h bits 4 and 3 are the SHUT0 and SHUT1
                  * flip-flops rather than INT3 and CRTT (io_syste).  After a reset
                  * the ITF reads bit 4 at F800:01BD: clear resumes through the
@@ -1380,10 +1384,17 @@ pc98_ppi_read_cb(void *opaque, unsigned port)
                  * firmware drops SHUT0 and resets the CPU through F0h.
                  * The H98S keeps bit 3 as CRTT, the SW1-1 resolution switch: the
                  * BIOS reads it when it programs the text GDC and picks 16- or
-                 * 20-line rows when it is set, 8- or 10-line rows when clear. */
-                return (uint8_t) (pc98_rs_modem_bits(d) | ((d->dsw1 & 1) << 3) |
+                 * 20-line rows when it is set, 8- or 10-line rows when clear.
+                 * Its ITF drops it from port 467h once it enters the
+                 * high-resolution branch (see pc98_h98s_mode_out()). */
+                const unsigned crtt = (d->h98s && (d->h98s_disp_mode & 0x02u))
+                    ? 0u
+                    : ((unsigned) (d->dsw1 & 1u) << 3);
+
+                return (uint8_t) (pc98_rs_modem_bits(d) | crtt |
                                   (d->h98s ? ((d->sys_port_c & PC98_SYS_C_SHUT0) >> 3) : 0u) |
                                   pc98_rtc_data_out(&d->rtc));
+            }
             /* Port C pin state: the board-level latch, which is what a read of
              * 35h returns on real hardware. */
             if (port == 2)
@@ -4559,6 +4570,18 @@ pc98_h98s_disp_out(uint16_t port, uint8_t val, void *priv)
     d->h98s_disp_ctrl = val;
 }
 
+/* PC-H98S 0467h display-mode latch.  The ITF writes 02h on the
+ * high-resolution cold-boot branch (F800:81D2) and expects the CRTT strap it
+ * read before that point to stay clear afterwards. */
+static void
+pc98_h98s_mode_out(uint16_t port, uint8_t val, void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+    (void) port;
+
+    d->h98s_disp_mode = val;
+}
+
 static uint8_t
 pc98_h98s_sasi_in(uint16_t port, void *priv)
 {
@@ -4965,6 +4988,7 @@ pc98_install_io(pc98_mb_t *d)
     if (d->h98s) {
         io_sethandler(0x0431, 1, pc98_h98s_disp_in, NULL, NULL,
                       pc98_h98s_disp_out, NULL, NULL, d);
+        io_sethandler(0x0467, 1, NULL, NULL, NULL, pc98_h98s_mode_out, NULL, NULL, d);
         io_sethandler(0x0468, 1, pc98_memsw_in, pc98_memsw_inw, NULL,
                       pc98_memsw_out, pc98_memsw_outw, NULL, d);
         io_sethandler(0x046a, 1, NULL, NULL, NULL, pc98_memsw_ctrl_out, NULL, NULL, d);
@@ -5142,6 +5166,7 @@ pc98_mb_reset(void *priv)
      * that does not exist yet. */
     d->sys_port_c = PC98_SYS_C_RESET;
     d->h98s_disp_ctrl = 0;
+    d->h98s_disp_mode = 0;
     d->rtc_ctrl     = 0;
     d->rtc_ext_mode = 0;
     d->cal_irq_ctrl = 0;
@@ -5365,19 +5390,14 @@ pc98_mb_init(const device_t *info)
     /* VX factory DIP defaults.  In particular SW2 bit 1 must be 1: a zero
      * selects Terminal Mode and the firmware intentionally avoids the normal
      * local display path.  SW1 bit 0 selects the normal PC-98 24 kHz display.
-     * SW1-3 reads high for a CRT, rather than a plasma display.  On the H98S
-     * the ITF reads this bit back through the system PPI (port 33h bit 3):
-     * set branches at F800:081D0 into the full cold-boot chain (EEPROM setup,
-     * ROM checksum, RAM test and boot device probing), clear goes straight to
-     * the boot stages. */
+     * SW1-3 reads high for a CRT, rather than a plasma display. */
     d->dsw1 = PC98_SW1_1 | PC98_SW1_3;
-    /* SW1-1 also tells the ITF which monitor is fitted: the dedicated H98
-     * high-resolution display reads back clear, a display that also does the
-     * standard screen reads back set.  Keep it in step with the machine's
-     * monitor setting; the ITF checks the strap before it runs its protected-
-     * mode test and reports PROTECTED MODE ERROR when the two disagree. */
-    if ((d->model == PC98_MODEL_H98S) && machine_get_config_int("h98s_display"))
-        d->dsw1 &= (uint8_t) ~PC98_SW1_1;
+    /* SW1-1 stays set whatever the H98S display setting is.  The ITF reads it
+     * back as port 33h bit 3 and branches on it at F800:81D0: clear writes the
+     * configuration block to the EEPROM and powers off with SYSTEM SHUTDOWN,
+     * set runs the EEPROM setup at F800:8277, which then reads the bit clear
+     * again through port 467h before its protected-mode test.  The display
+     * type itself reaches the firmware through port 431h bit 2. */
     d->dsw2 = 0xe3;
     if (((d->model == PC98_MODEL_VX) || (d->model == PC98_MODEL_H98S)) && machine_get_config_int("gdc_clock_fast"))
         d->dsw2 &= ~0x80u;
