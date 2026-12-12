@@ -1,4 +1,4 @@
-/*
+﻿/*
  * 86Box integration for the PC-9801 video core.
  *
  * This device maps the standard low-resolution PC-98 video apertures and I/O
@@ -39,6 +39,8 @@
  * 94x94 JIS cells of 72 bytes (24 rows of 3 bytes, MSB left), indexed like
  * the GDC character code; a cell the font does not cover stays zero. */
 #define PC98_FONT24_PATH          "roms/machines/pc9801/font24.rom"
+/* Set to 1 to log every AGDC command and its parameters. */
+#define PC98_AGDC_TRACE           0
 #define PC98_FONT24_CELLS         (94u * 94u)
 #define PC98_FONT24_GLYPH         72u
 #define PC98_FONT24_SIZE          (PC98_FONT24_CELLS * PC98_FONT24_GLYPH)
@@ -153,6 +155,15 @@ struct pc98_86box_t {
     uint8_t         *ipl;
     uint8_t         *font24;      /* optional; see PC98_FONT24_PATH */
     uint8_t         *font24_have; /* one bit per font24 cell that has dots */
+    /* NEC uPD72120 AGDC: register n sits at I/O 4(n>>4)A(n&0F)h, so the
+     * block runs from 40A0h to 4FAFh.  The firmware also writes 006Ah to say
+     * which chip draws, but it issues the AGDC commands either way, so the
+     * engine executes them as they arrive. */
+    uint16_t         agdc[0x80];
+    /* PGPORT (43AEh) carries PUT/GET data; the command sets the address. */
+    uint16_t         agdc_port;
+    uint32_t         agdc_port_addr;
+    int              agdc_port_left;
     uint8_t         *firmware_banks;
     const uint8_t   *ide_bios;
     uint8_t          ipl_bank;
@@ -752,6 +763,420 @@ pc98_outw(uint16_t port, uint16_t val, void *priv)
     pc98_video_out16(&d->core, port, val);
     pc98_page_changed(d, display, cpu);
     pc98_gdc_schedule(d);
+}
+
+/*
+ * NEC uPD72120 AGDC (PC-H98 series).
+ *
+ * The PC-H98 keeps the uPD7220 pair for text and adds this engine for the
+ * high-resolution graphics screen.  The ITF selects it with 006Ah = 67h,
+ * programs coordinates and a command, then waits for status bits 0-1 to
+ * clear; the reference disk's setup screens draw the same way.
+ *
+ * Register n appears at I/O 4(n>>4)A(n&0F)h, so the block runs over
+ * 40A0h-4FAFh.  Only the drawing half is modelled, and only the commands the
+ * firmware issues: dot, line, rectangle (outline and fill), copy and
+ * PUT/GET, all with the sixteen logic operations over the planar display
+ * memory.  The display-timing half of the chip just latches.
+ */
+enum {
+    AGDC_EADORG_L = 0x00, AGDC_EADORG_H = 0x02,
+    AGDC_EAD1_L   = 0x04, AGDC_EAD1_H   = 0x06,
+    AGDC_EAD2_L   = 0x08, AGDC_EAD2_H   = 0x0a,
+    AGDC_PDISPS_L = 0x0c, AGDC_PDISPS_H = 0x0e,
+    AGDC_PDISPD_L = 0x10, AGDC_PDISPD_H = 0x12,
+    AGDC_PMAX     = 0x14,
+    AGDC_MOD      = 0x16,
+    AGDC_PTNP_L   = 0x18, AGDC_PTNP_H   = 0x1a,
+    AGDC_STATUS   = 0x3c, AGDC_CTRL      = 0x3d, AGDC_PGPORT = 0x3e,
+    AGDC_X        = 0x40, AGDC_Y         = 0x42,
+    AGDC_DX       = 0x44, AGDC_DY        = 0x46,
+    AGDC_XS       = 0x48, AGDC_YS        = 0x4a,
+    AGDC_XE       = 0x4c, AGDC_YE        = 0x4e,
+    AGDC_XC       = 0x50, AGDC_YC        = 0x52,
+    AGDC_DH       = 0x54, AGDC_DV        = 0x56,
+    AGDC_PITCHS   = 0x58, AGDC_PITCHD    = 0x5a,
+    AGDC_STMAX    = 0x5c, AGDC_PLANES    = 0x5e,
+    AGDC_PTNCNT   = 0x60,
+    AGDC_XCLMIN   = 0x62, AGDC_YCLMIN    = 0x64,
+    AGDC_XCLMAX   = 0x66, AGDC_YCLMAX    = 0x68,
+    AGDC_MAGCLIP  = 0x6c,
+    AGDC_CMD_L    = 0x6e, AGDC_CMD_H     = 0x6f
+};
+
+static uint16_t *
+agdc_mem(pc98_86box_t *d, unsigned plane, uint32_t addr)
+{
+    return &d->core.gvram[d->core.cpu_page & 1u][plane & (PC98_GVRAM_PLANES - 1u)]
+                         [addr & (PC98_GVRAM_WORDS - 1u)];
+}
+
+static uint32_t
+agdc_ead(const pc98_86box_t *d, unsigned lo, unsigned hi)
+{
+    return ((uint32_t) (d->agdc[hi] & 0xffu) << 16) | d->agdc[lo];
+}
+
+/* PMAX marks planes 0..N: the highest set bit decides how many are drawn.
+ * The firmware programs values for the chip's full sixteen planes, so clamp
+ * to the four the PC-98 display memory has. */
+static unsigned
+agdc_planes(const pc98_86box_t *d)
+{
+    unsigned planes = 1u;
+
+    for (unsigned i = 0; i < PC98_GVRAM_PLANES; i++)
+        if (d->agdc[AGDC_PMAX] & (1u << i))
+            planes = i + 1u;
+    if (d->agdc[AGDC_PMAX] & ~((1u << PC98_GVRAM_PLANES) - 1u))
+        planes = PC98_GVRAM_PLANES;
+    return planes;
+}
+
+/* The sixteen drawing modes of the chip, applied per plane. */
+static uint16_t
+agdc_logic(unsigned mode, uint16_t dst, uint16_t src)
+{
+    const uint16_t nd = (uint16_t) ~dst;
+
+    switch (mode & 0x0fu) {
+        case 0x0: return src;
+        case 0x1: return (uint16_t) ~src;
+        case 0x2: return 0x0000;
+        case 0x3: return 0xffff;
+        case 0x4: return (uint16_t) (dst ^ src);
+        case 0x5: return (uint16_t) (dst ^ ~src);
+        case 0x6: return (uint16_t) ~dst;
+        case 0x7: return dst;
+        case 0x8: return (uint16_t) (dst & src);
+        case 0x9: return (uint16_t) (dst & ~src);
+        case 0xa: return (uint16_t) (nd & src);
+        case 0xb: return (uint16_t) (nd & ~src);
+        case 0xc: return (uint16_t) (dst | src);
+        case 0xd: return (uint16_t) (dst | ~src);
+        case 0xe: return (uint16_t) (nd | src);
+        default:  return (uint16_t) (nd | ~src);
+    }
+}
+
+/* Write src through the mode of that plane, only over the masked dots. */
+static void
+agdc_write_word(pc98_86box_t *d, unsigned plane, uint32_t addr, uint16_t mask, uint16_t src)
+{
+    uint16_t      *p    = agdc_mem(d, plane, addr);
+    const unsigned mode = (d->agdc[AGDC_PLANES] & (1u << plane))
+                            ? ((d->agdc[AGDC_MOD] >> 4) & 0x0fu)
+                            : (d->agdc[AGDC_MOD] & 0x0fu);
+
+    *p = (uint16_t) ((*p & ~mask) | (agdc_logic(mode, *p, src) & mask));
+}
+
+static int
+agdc_clip_x(const pc98_86box_t *d, int *x0, int *x1)
+{
+    /* Clipping mode 00 keeps drawing inside the rectangle; 01 disables it. */
+    if (((d->agdc[AGDC_MAGCLIP] >> 8) & 3u) != 0u)
+        return (*x0 <= *x1);
+    if (*x0 < (int) (int16_t) d->agdc[AGDC_XCLMIN])
+        *x0 = (int) (int16_t) d->agdc[AGDC_XCLMIN];
+    if (*x1 > (int) (int16_t) d->agdc[AGDC_XCLMAX])
+        *x1 = (int) (int16_t) d->agdc[AGDC_XCLMAX];
+    return (*x0 <= *x1);
+}
+
+static int
+agdc_clip_y(const pc98_86box_t *d, int *y0, int *y1)
+{
+    if (((d->agdc[AGDC_MAGCLIP] >> 8) & 3u) != 0u)
+        return (*y0 <= *y1);
+    if (*y0 < (int) (int16_t) d->agdc[AGDC_YCLMIN])
+        *y0 = (int) (int16_t) d->agdc[AGDC_YCLMIN];
+    if (*y1 > (int) (int16_t) d->agdc[AGDC_YCLMAX])
+        *y1 = (int) (int16_t) d->agdc[AGDC_YCLMAX];
+    return (*y0 <= *y1);
+}
+
+/* Paint the rectangle (x0,y0)-(x1,y1) with a solid source. */
+static void
+agdc_fill(pc98_86box_t *d, int x0, int y0, int x1, int y1)
+{
+    const unsigned planes = agdc_planes(d);
+    const unsigned dorg   = (d->agdc[AGDC_EADORG_H] >> 8) & 0x0fu;
+    const uint32_t base   = agdc_ead(d, AGDC_EADORG_L, AGDC_EADORG_H);
+    const unsigned pitch  = d->agdc[AGDC_PITCHD] & 0x0fffu;
+
+    if (x0 > x1) {
+        const int t = x0;
+        x0          = x1;
+        x1          = t;
+    }
+    if (y0 > y1) {
+        const int t = y0;
+        y0          = y1;
+        y1          = t;
+    }
+    if (!agdc_clip_x(d, &x0, &x1) || !agdc_clip_y(d, &y0, &y1))
+        return;
+    if ((x0 < 0) || (y0 < 0))
+        return;
+
+    for (int y = y0; y <= y1; y++) {
+        const unsigned wx0  = (unsigned) (x0 + dorg) >> 4;
+        const unsigned wx1  = (unsigned) (x1 + dorg) >> 4;
+        const uint32_t line = base + (uint32_t) y * pitch;
+        for (unsigned w = wx0; w <= wx1; w++) {
+            const unsigned lo = (w == wx0) ? ((unsigned) (x0 + dorg) & 0x0fu) : 0u;
+            const unsigned hi = (w == wx1) ? ((unsigned) (x1 + dorg) & 0x0fu) : 15u;
+            const uint16_t mask = (uint16_t) (((1u << (hi + 1u)) - 1u) & ~((1u << lo) - 1u));
+            for (unsigned p = 0; p < planes; p++)
+                agdc_write_word(d, p, line + w, mask, 0xffffu);
+        }
+    }
+}
+
+static unsigned
+agdc_get_bit(pc98_86box_t *d, unsigned plane, uint32_t base, unsigned pitch,
+             unsigned dorg, int x, int y)
+{
+    const uint32_t a = base + (uint32_t) y * pitch + ((unsigned) (x + (int) dorg) >> 4);
+
+    return (*agdc_mem(d, plane, a) >> ((unsigned) (x + (int) dorg) & 0x0fu)) & 1u;
+}
+
+static void
+agdc_put_bit(pc98_86box_t *d, unsigned plane, uint32_t base, unsigned pitch,
+             unsigned dorg, int x, int y, unsigned bit)
+{
+    const uint32_t a    = base + (uint32_t) y * pitch + ((unsigned) (x + (int) dorg) >> 4);
+    const uint16_t mask = (uint16_t) (1u << ((unsigned) (x + (int) dorg) & 0x0fu));
+
+    agdc_write_word(d, plane, a, mask, bit ? 0xffffu : 0x0000u);
+}
+
+/* Dot at (x,y). */
+static void
+agdc_dot(pc98_86box_t *d, int x, int y)
+{
+    const unsigned planes = agdc_planes(d);
+    const unsigned dorg   = (d->agdc[AGDC_EADORG_H] >> 8) & 0x0fu;
+    const uint32_t base   = agdc_ead(d, AGDC_EADORG_L, AGDC_EADORG_H);
+    const unsigned pitch  = d->agdc[AGDC_PITCHD] & 0x0fffu;
+
+    if (!agdc_clip_x(d, &x, &x) || !agdc_clip_y(d, &y, &y))
+        return;
+    if ((x < 0) || (y < 0))
+        return;
+
+    for (unsigned p = 0; p < planes; p++)
+        agdc_put_bit(d, p, base, pitch, dorg, x, y, 1u);
+}
+
+/* Straight line, Bresenham, both ends inclusive. */
+static void
+agdc_line(pc98_86box_t *d, int x0, int y0, int x1, int y1)
+{
+    int dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
+    int dy = (y1 > y0) ? (y1 - y0) : (y0 - y1);
+    const int sx = (x1 > x0) ? 1 : -1;
+    const int sy = (y1 > y0) ? 1 : -1;
+    int       err = dx - dy;
+
+    for (;;) {
+        agdc_dot(d, x0, y0);
+        if ((x0 == x1) && (y0 == y1))
+            break;
+        {
+            const int e2 = err << 1;
+            if (e2 > -dy) {
+                err -= dy;
+                x0 += sx;
+            }
+            if (e2 < dx) {
+                err += dx;
+                y0 += sy;
+            }
+        }
+    }
+}
+
+/* Copy a width x height area, bit by bit, from the source to the target. */
+static void
+agdc_copy(pc98_86box_t *d, uint32_t sbase, unsigned sdorg,
+          uint32_t dbase, unsigned ddorg, int w, int h)
+{
+    const unsigned planes = agdc_planes(d);
+    const unsigned spitch = d->agdc[AGDC_PITCHS] & 0x0fffu;
+    const unsigned dpitch = d->agdc[AGDC_PITCHD] & 0x0fffu;
+
+    if ((w <= 0) || (h <= 0))
+        return;
+
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            for (unsigned p = 0; p < planes; p++) {
+                const unsigned bit = agdc_get_bit(d, p, sbase, spitch, sdorg, x, y);
+                agdc_put_bit(d, p, dbase, dpitch, ddorg, x, y, bit);
+            }
+}
+
+static void
+agdc_command(pc98_86box_t *d, uint8_t opcode, uint8_t flags)
+{
+    const int x  = (int) (int16_t) d->agdc[AGDC_X];
+    const int y  = (int) (int16_t) d->agdc[AGDC_Y];
+    const int dx = (int) (int16_t) d->agdc[AGDC_DX];
+    const int dy = (int) (int16_t) d->agdc[AGDC_DY];
+    const int xs = (int) (int16_t) d->agdc[AGDC_XS];
+    const int ys = (int) (int16_t) d->agdc[AGDC_YS];
+    const int dh = (int) d->agdc[AGDC_DH];
+    const int dv = (int) d->agdc[AGDC_DV];
+
+#if PC98_AGDC_TRACE
+    pclog("[AGDC] op=%02X fl=%02X X=%d Y=%d XS=%d YS=%d DX=%d DY=%d DH=%d DV=%d MOD=%04X PLN=%04X PMAX=%04X EADORG=%06X PITCH=%u CLIP=%d,%d-%d,%d\n",
+          opcode, flags, x, y, xs, ys, dx, dy, dh, dv, d->agdc[AGDC_MOD],
+          d->agdc[AGDC_PLANES], d->agdc[AGDC_PMAX],
+          agdc_ead(d, AGDC_EADORG_L, AGDC_EADORG_H), d->agdc[AGDC_PITCHD] & 0x0fffu,
+          (int) (int16_t) d->agdc[AGDC_XCLMIN], (int) (int16_t) d->agdc[AGDC_YCLMIN],
+          (int) (int16_t) d->agdc[AGDC_XCLMAX], (int) (int16_t) d->agdc[AGDC_YCLMAX]);
+#endif
+
+    switch (opcode) {
+        case 0x08: /* DOT_D: dot at (X, Y) */
+            agdc_dot(d, x, y);
+            break;
+        case 0x0c: /* A_DOT_M / 0x10 R_DOT_M: dot, relative adds (DX, DY) */
+        case 0x10:
+            agdc_dot(d, x, y);
+            break;
+        case 0x14: /* absolute lines, (X,Y) - (XS,YS) */
+        case 0x18:
+        case 0x1c:
+        case 0x20:
+        case 0x24:
+        case 0x28:
+        case 0x2c:
+            agdc_line(d, x, y, xs, ys);
+            break;
+        case 0x30: /* relative lines, (X,Y) - (X+DX,Y+DY) */
+        case 0x32:
+        case 0x34:
+        case 0x38:
+        case 0x3c:
+        case 0x40:
+        case 0x44:
+            agdc_line(d, x, y, x + dx, y + dy);
+            break;
+        case 0x48: /* A_REC: rectangle outline, (X,Y) - (XS,YS) */
+            agdc_line(d, x, y, xs, y);
+            agdc_line(d, x, ys, xs, ys);
+            agdc_line(d, x, y, x, ys);
+            agdc_line(d, xs, y, xs, ys);
+            break;
+        case 0x4c: /* R_REC: rectangle outline by (DX, DY) */
+            agdc_line(d, x, y, x + dx, y);
+            agdc_line(d, x, y + dy, x + dx, y + dy);
+            agdc_line(d, x, y, x, y + dy);
+            agdc_line(d, x + dx, y, x + dx, y + dy);
+            break;
+        case 0x8c: /* A_REC_FILL_C: rectangle fill, (X,Y) - (XS,YS) */
+        case 0x8e: /* A_REC_FILL_A: same, the address form is not needed */
+            agdc_fill(d, x, y, xs, ys);
+            break;
+        case 0x90: /* R_REC_FILL: rectangle fill by (DX, DY) */
+            agdc_fill(d, x, y, x + dx, y + dy);
+            break;
+        case 0x78: /* COPY_AA: EAD2 -> EAD1 */
+            agdc_copy(d, agdc_ead(d, AGDC_EAD2_L, AGDC_EAD2_H), (d->agdc[AGDC_EAD2_H] >> 8) & 0x0fu,
+                      agdc_ead(d, AGDC_EAD1_L, AGDC_EAD1_H), (d->agdc[AGDC_EAD1_H] >> 8) & 0x0fu,
+                      dh, dv);
+            break;
+        case 0x7c: /* COPY_CA: (XS,YS) -> EAD1 */
+            agdc_copy(d, agdc_ead(d, AGDC_EADORG_L, AGDC_EADORG_H),
+                      (d->agdc[AGDC_EADORG_H] >> 8) & 0x0fu,
+                      agdc_ead(d, AGDC_EAD1_L, AGDC_EAD1_H), (d->agdc[AGDC_EAD1_H] >> 8) & 0x0fu,
+                      dh, dv);
+            break;
+        case 0x80: /* COPY_AC: (XS,YS) -> (X,Y) */
+        case 0x84: /* COPY_CC: (XS,YS) -> (X,Y) */
+            agdc_copy(d, agdc_ead(d, AGDC_EADORG_L, AGDC_EADORG_H),
+                      (d->agdc[AGDC_EADORG_H] >> 8) & 0x0fu,
+                      agdc_ead(d, AGDC_EADORG_L, AGDC_EADORG_H),
+                      (d->agdc[AGDC_EADORG_H] >> 8) & 0x0fu,
+                      dh, dv);
+            break;
+        case 0x94: /* PUT_A: PGPORT -> display memory at EAD1 */
+        case 0x96: /* GET_A: display memory at EAD1 -> PGPORT */
+            d->agdc_port_addr = agdc_ead(d, AGDC_EAD1_L, AGDC_EAD1_H);
+            d->agdc_port_left = dh ? dh : 1;
+            break;
+        default:
+            break;
+    }
+    (void) flags;
+}
+
+static uint8_t
+agdc_in(uint16_t port, void *priv)
+{
+    pc98_86box_t  *d   = (pc98_86box_t *) priv;
+    const unsigned r   = (unsigned) ((((port >> 8) & 0x0fu) << 4) | (port & 0x0fu));
+    const unsigned hi  = port & 1u;
+
+    if ((port & 0x00f0u) != 0x00a0u)
+        return 0xffu;
+
+    /* Status is a read-only word.  Nothing is ever in flight, and no dot has
+     * been clipped away, so it always reads zero. */
+    if ((r & 0x7eu) == AGDC_STATUS)
+        return 0x00u;
+
+    if ((r & 0x7eu) == AGDC_PGPORT) {
+        if (!hi && (d->agdc_port_left > 0)) {
+            d->agdc_port = *agdc_mem(d, 0, d->agdc_port_addr);
+            d->agdc_port_addr++;
+            d->agdc_port_left--;
+        }
+        return hi ? (uint8_t) (d->agdc_port >> 8) : (uint8_t) (d->agdc_port & 0xffu);
+    }
+
+    return hi ? (uint8_t) (d->agdc[r & 0x7fu] >> 8)
+              : (uint8_t) (d->agdc[r & 0x7fu] & 0xffu);
+}
+
+static void
+agdc_out(uint16_t port, uint8_t val, void *priv)
+{
+    pc98_86box_t  *d  = (pc98_86box_t *) priv;
+    const unsigned r  = (unsigned) ((((port >> 8) & 0x0fu) << 4) | (port & 0x0fu));
+    const unsigned hi = port & 1u;
+
+    if ((port & 0x00f0u) != 0x00a0u)
+        return;
+
+    if (r == AGDC_STATUS) { /* BANK, next to the status word */
+        d->agdc[AGDC_STATUS] = (uint16_t) ((d->agdc[AGDC_STATUS] & 0xff00u) | val);
+        return;
+    }
+    if (r == AGDC_CTRL) {
+        if (val & 0x01u) /* software reset */
+            memset(d->agdc, 0, sizeof(d->agdc));
+        return;
+    }
+    if ((r & 0x7eu) == AGDC_PGPORT) {
+        d->agdc_port = hi ? (uint16_t) ((d->agdc_port & 0x00ffu) | ((uint16_t) val << 8))
+                          : (uint16_t) ((d->agdc_port & 0xff00u) | val);
+        if (hi && (d->agdc_port_left > 0)) {
+            *agdc_mem(d, 0, d->agdc_port_addr) = d->agdc_port;
+            d->agdc_port_addr++;
+            d->agdc_port_left--;
+        }
+        return;
+    }
+
+    d->agdc[r & 0x7fu] = (uint16_t) ((d->agdc[r & 0x7fu] & 0xff00u) | val);
+
+    if ((r & 0x7fu) == AGDC_CMD_H)
+        agdc_command(d, val, (uint8_t) (d->agdc[AGDC_CMD_L] & 0xffu));
 }
 
 /*
@@ -3118,6 +3543,18 @@ pc98_init(const device_t *info)
             io_sethandler(vp[i], 1, pc98_inb, NULL, NULL, pc98_outb, NULL, NULL, d);
 
         io_sethandler(0x04a0, 0x10, pc98_inb, pc98_inw, NULL, pc98_outb, pc98_outw, NULL, d);
+
+        /* NEC uPD72120 AGDC.  Only the register blocks are decoded; the
+         * 43Ah block stops short of the IPL bank latch at 043Dh. */
+        if (d->ipl_h98s) {
+            io_sethandler(0x40a0, 0x10, agdc_in, NULL, NULL, agdc_out, NULL, NULL, d);
+            io_sethandler(0x41a0, 0x10, agdc_in, NULL, NULL, agdc_out, NULL, NULL, d);
+            io_sethandler(0x43ac, 0x04, agdc_in, NULL, NULL, agdc_out, NULL, NULL, d);
+            io_sethandler(0x44a0, 0x10, agdc_in, NULL, NULL, agdc_out, NULL, NULL, d);
+            io_sethandler(0x45a0, 0x10, agdc_in, NULL, NULL, agdc_out, NULL, NULL, d);
+            io_sethandler(0x46a0, 0x10, agdc_in, NULL, NULL, agdc_out, NULL, NULL, d);
+            io_sethandler(0x47a0, 0x10, agdc_in, NULL, NULL, agdc_out, NULL, NULL, d);
+        }
 
         io_sethandler(0x043d, 1, NULL, NULL, NULL, ipl_bank_out, NULL, NULL, d);
         /* The H98S ITF detects EMS by writing AA55h at B0000h with 43Dh's
