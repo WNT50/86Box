@@ -29,8 +29,15 @@
  *
  *          The PC-9801H98S ITF reports the same miss latch on bit 0 of the
  *          undocumented port 9891h and tests the 8 KiB at 1000:0000h, where it
- *          has relocated itself (H98S ITF BC97h..BDC6h).  043Dh and 043Fh
- *          belong to vid_pc98.c on that machine.
+ *          has relocated itself (H98S ITF F800:BCF7 block, run at C000:3CF7).
+ *          It fills the area with a 00h-FFh pattern while CR0.CD/NW keep the
+ *          cache out of the way, then reads it back and expects the miss latch
+ *          on the first byte of every 16-byte line and clear on the rest.
+ *          The fill is a CPU write, so it must also invalidate the line that
+ *          was cached before the test: with the cache disabled a real L1 does
+ *          not hold the new data, and without that invalidation every line
+ *          stays "cached" from the earlier pass and the ITF reports CACHE
+ *          ERROR.  043Dh and 043Fh belong to vid_pc98.c on that machine.
  *
  *          The PC-9801BX4 ITF runs the same test on another area: it reads
  *          5800:0000 upward for 8, 16 or 32 KiB (BX4 ITF F800:16CB..1764),
@@ -88,6 +95,39 @@ pc9821_cache_read_b(uint32_t addr, void *priv)
     /* MEM_MAPPING_CPU_ONLY leaves read_mapping_bus on ram_low_mapping, and
      * mem_readb_phys() skips addreadlookup() so readlookup2[] stays clear. */
     return mem_readb_phys(addr);
+}
+
+/* A CPU write with the cache off goes straight to DRAM and invalidates any
+ * line that was cached for that address, which is what makes the ITF's
+ * pattern fill leave the following read cold. */
+static void
+pc9821_cache_write_b(uint32_t addr, uint8_t val, void *priv)
+{
+    pc9821_cache_t *dev  = (pc9821_cache_t *) priv;
+    const uint32_t  line = (addr - dev->base) >> 4;
+
+    dev->lines[line >> 3] &= (uint8_t) ~(1u << (line & 7u));
+    mem_writeb_phys(addr, val);
+}
+
+static void
+pc9821_cache_write_w(uint32_t addr, uint16_t val, void *priv)
+{
+    pc9821_cache_t *dev  = (pc9821_cache_t *) priv;
+    const uint32_t  line = (addr - dev->base) >> 4;
+
+    dev->lines[line >> 3] &= (uint8_t) ~(1u << (line & 7u));
+    mem_writew_phys(addr, val);
+}
+
+static void
+pc9821_cache_write_l(uint32_t addr, uint32_t val, void *priv)
+{
+    pc9821_cache_t *dev  = (pc9821_cache_t *) priv;
+    const uint32_t  line = (addr - dev->base) >> 4;
+
+    dev->lines[line >> 3] &= (uint8_t) ~(1u << (line & 7u));
+    mem_writel_phys(addr, val);
 }
 
 static uint8_t
@@ -158,7 +198,7 @@ pc9821_cache_init(const device_t *info)
     }
     mem_mapping_add(&dev->mon_map, dev->base, dev->size,
                     pc9821_cache_read_b, NULL, NULL,
-                    NULL, NULL, NULL,
+                    pc9821_cache_write_b, pc9821_cache_write_w, pc9821_cache_write_l,
                     NULL, MEM_MAPPING_INTERNAL | MEM_MAPPING_CPU_ONLY, dev);
     mem_mapping_disable(&dev->mon_map);
 
