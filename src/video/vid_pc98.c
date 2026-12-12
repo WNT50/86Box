@@ -35,6 +35,13 @@
 #include <limits.h>
 
 #define PC98_FONT_PATH            "roms/machines/pc9801/font.rom"
+/* Optional 24-dot kanji font for the PC-H98S high-resolution text screen.
+ * 94x94 JIS cells of 72 bytes (24 rows of 3 bytes, MSB left), indexed like
+ * the GDC character code; a cell the font does not cover stays zero. */
+#define PC98_FONT24_PATH          "roms/machines/pc9801/font24.rom"
+#define PC98_FONT24_CELLS         (94u * 94u)
+#define PC98_FONT24_GLYPH         72u
+#define PC98_FONT24_SIZE          (PC98_FONT24_CELLS * PC98_FONT24_GLYPH)
 #define PC98_KANJI_X01_PATH       "roms/machines/pc9801/24256c-x01.bin"
 #define PC98_KANJI_X02_PATH       "roms/machines/pc9801/24256c-x02.bin"
 #define PC98_KANJI_X03_PATH       "roms/machines/pc9801/24256c-x03.bin"
@@ -144,6 +151,8 @@ struct pc98_86box_t {
     uint8_t          logged_state;
 #endif
     uint8_t         *ipl;
+    uint8_t         *font24;      /* optional; see PC98_FONT24_PATH */
+    uint8_t         *font24_have; /* one bit per font24 cell that has dots */
     uint8_t         *firmware_banks;
     const uint8_t   *ide_bios;
     uint8_t          ipl_bank;
@@ -1231,6 +1240,32 @@ done:
     return ok;
 }
 
+/* Load the optional 24-dot kanji font and record which cells it covers, so
+ * the renderer can fall back to FONT.ROM for the characters it lacks. */
+static void
+load_font24(pc98_86box_t *d)
+{
+    d->font24      = (uint8_t *) malloc(PC98_FONT24_SIZE);
+    d->font24_have = (uint8_t *) calloc((PC98_FONT24_CELLS + 7u) / 8u, 1u);
+    if (!d->font24 || !d->font24_have || !pc98_rom_read_exact(PC98_FONT24_PATH, d->font24, PC98_FONT24_SIZE)) {
+        free(d->font24_have);
+        free(d->font24);
+        d->font24_have = NULL;
+        d->font24      = NULL;
+        return;
+    }
+
+    for (unsigned cell = 0; cell < PC98_FONT24_CELLS; cell++) {
+        const uint8_t *glyph = &d->font24[cell * PC98_FONT24_GLYPH];
+        for (unsigned i = 0; i < PC98_FONT24_GLYPH; i++) {
+            if (glyph[i]) {
+                d->font24_have[cell >> 3] |= (uint8_t) (1u << (cell & 7u));
+                break;
+            }
+        }
+    }
+}
+
 static const video_timings_t pc98_timings = {
     .type    = VIDEO_ISA,
     .write_b = 4,
@@ -1304,6 +1339,29 @@ pc98_font_offset(const pc98_video_t *v, uint16_t code,
     if (v->video_ff[3])
         return (0x800u + (uint32_t) (code & 0xffu) * 16u + (line & 15u)) & (PC98_FONT_ADDRESS_SIZE - 1u);
     return ((uint32_t) (code & 0xffu) * 8u + ((lr >= 16u) ? ((line >> 1) & 7u) : (line & 7u))) & (PC98_FONT_ADDRESS_SIZE - 1u);
+}
+
+/* 24-dot glyph for a double-byte GDC code, or NULL when the font does not
+ * cover it.  The code keeps the JIS ten byte in its high byte and the row
+ * number (JIS ku, without the 0x20 offset) in its low byte, so the cell
+ * index is the same dense (ku, ten) numbering the PS/55 font card uses.
+ * The PS/55 system font is not complete; a cell it leaves empty falls back
+ * to the 16-dot FONT.ROM image instead of showing a blank. */
+static const uint8_t *
+pc98_font24_glyph(const pc98_86box_t *d, uint16_t code)
+{
+    const unsigned ku  = (code >> 8) & 0x7fu;
+    const unsigned ten = code & 0x7fu;
+    unsigned       cell;
+
+    if (!d->font24 || (ku < 1u) || (ku > 94u) || (ten < 0x21u) || (ten > 0x7eu))
+        return NULL;
+
+    cell = (ku - 1u) * 94u + (ten - 0x21u);
+    if (!(d->font24_have[cell >> 3] & (1u << (cell & 7u))))
+        return NULL;
+
+    return &d->font24[cell * PC98_FONT24_GLYPH];
 }
 
 static uint8_t
@@ -1485,7 +1543,7 @@ pc98_render_text_scanline(pc98_86box_t *d, const upd7220_t *g,
                           uint32_t base,
                           unsigned cols, unsigned widthmul, unsigned cell_dots,
                           unsigned lr, unsigned char_size,
-                          unsigned sy, unsigned y,
+                          unsigned sy, unsigned sub, unsigned y,
                           int cursor_on, int blink_off)
 {
     const unsigned ox             = d->layout.text_dx;
@@ -1494,6 +1552,16 @@ pc98_render_text_scanline(pc98_86box_t *d, const upd7220_t *g,
     const uint16_t *tvram        = pc98_text_ram(d, g);
     unsigned      last_underline = 0;
     uint16_t      last_pcg       = 0xffffu;
+
+    /* The PC-H98S high-resolution text puts a 15-line character cell (30
+     * raster lines with the repeat bit) on the same 16-line font.  Its last
+     * row would never be fetched, so fold it into the row above instead of
+     * resampling: no stroke is lost and no row is shown twice. */
+    const int     merge_last      = (char_size == 16u) && (lr == 15u) && (sy == 14u);
+    /* A 24-dot kanji dropped into the same 30-line cell keeps whole pixels
+     * too: centre its 24 rows, three blank rows above and below. */
+    const int     font24_row      = (int) (sy * 2u + sub) - ((int) lr - 12);
+    const int     font24_ok       = d->font24 && d->ipl_h98s && (g->mode & 0x08u);
 
     for (unsigned col = 0; col < cols;) {
         const uint32_t ta       = (base + col * widthmul) & 0x0fffu;
@@ -1545,48 +1613,92 @@ pc98_render_text_scanline(pc98_86box_t *d, const upd7220_t *g,
             unsigned semigraphics = v->video_ff[0] && !!(attr & 0x10u) && !hi;
             unsigned cursor_here  = cursor_on && (((g->ead & 0x0fffu) == ta) || (halves == 2u && ((g->ead + 1u) & 0x0fffu) == ta));
 
-            uint8_t bits = 0;
+            /* One row of the glyph, one bit per font dot, MSB on the left.
+             * The 24-dot font feeds twelve columns per half cell. */
+            unsigned font_cols = 8u;
+            uint32_t bits      = 0;
+            int      wide24    = 0;
 
             if (!hidden) {
                 if (hi) {
-                    if (sy < 16u) {
+                    /* Only ordinary kanji come from the 24-dot font; the
+                     * 08xx single-byte area and the 56xx/57xx gaiji RAM have
+                     * their own storage. */
+                    const uint8_t *glyph = (font24_ok && (halves == 2u)) ? pc98_font24_glyph(d, code) : NULL;
+                    if (glyph) {
+                        wide24    = 1;
+                        font_cols = 12u;
+                        if ((font24_row >= 0) && (font24_row < 24)) {
+                            const uint32_t row24 = ((uint32_t) glyph[font24_row * 3u] << 16)
+                                                 | ((uint32_t) glyph[font24_row * 3u + 1u] << 8)
+                                                 | (uint32_t) glyph[font24_row * 3u + 2u];
+                            bits = half ? (row24 & 0x0fffu) : (row24 >> 12);
+                        }
+                    } else if (sy < 16u) {
                         const unsigned glyph_half = ((code & 0x7e00u) == 0x5600u) ? pcg_half : half;
                         bits                      = v->font_rom[pc98_font_offset(v, code, sy, glyph_half, lr)];
+                        if (merge_last)
+                            bits |= v->font_rom[pc98_font_offset(v, code, 15u, glyph_half, lr)];
                     }
                 } else if (semigraphics) {
                     bits = pc98_semigraphics_bits(lo, sy, char_size);
                 } else if (sy < char_size) {
                     bits = v->font_rom[pc98_font_offset(v, code, sy, 0, lr)];
+                    if (merge_last)
+                        bits |= v->font_rom[pc98_font_offset(v, code, 15u, 0, lr)];
                 }
             }
 
+            const uint32_t dot_mask  = (1u << font_cols) - 1u;
+            const uint32_t half_mask = (1u << (font_cols / 2u)) - 1u;
+
             if (sy == lr - 1u) {
-                if (underline)
-                    bits = 0x0fu;
-                if (last_underline)
-                    bits |= 0xf0u;
+                if (wide24) {
+                    /* The 24-dot glyph sits two dots inside its cell on each
+                     * side; the underline runs under the whole character. */
+                    if (underline || last_underline)
+                        bits = dot_mask;
+                } else {
+                    if (underline)
+                        bits = half_mask;
+                    if (last_underline)
+                        bits |= half_mask << (font_cols / 2u);
+                }
             }
             if (vline)
-                bits |= 0x08u;
+                bits |= 1u << (font_cols - 5u);
 
             if (cursor_here && sy >= g->ctop && sy <= g->cbot)
-                bits ^= 0xffu;
+                bits ^= dot_mask;
             if (blink)
                 bits = 0;
             if (reverse)
-                bits ^= 0xffu;
+                bits ^= dot_mask;
 
-            for (unsigned sx = 0; sx < 8u; sx++) {
-                if (!(bits & (0x80u >> sx)))
-                    continue;
-                /* One font dot spans cell_dots/8 screen dots: 1 normally, 2 in
-                 * the 16-dot character mode and 3.5 on the PC-H98S high-
-                 * resolution screen. */
-                const unsigned cell = col + half;
-                const unsigned x0   = cell * cell_dots + (sx * cell_dots) / 8u + ox;
-                const unsigned x1   = cell * cell_dots + ((sx + 1u) * cell_dots) / 8u + ox;
-                for (unsigned x = x0; x < x1 && x < width; x++)
-                    d->monitor->target_buffer->line[y][x] = pc98_digital_rgb(color);
+            if (wide24) {
+                /* 24 columns of whole pixels in the 28-dot character cell:
+                 * two blank dots on the left, the rest on the right. */
+                const unsigned xbase = col * cell_dots + ox + 2u;
+                for (unsigned sx = 0; sx < font_cols; sx++) {
+                    if (!(bits & (1u << (font_cols - 1u - sx))))
+                        continue;
+                    const unsigned x = xbase + half * font_cols + sx;
+                    if (x < width)
+                        d->monitor->target_buffer->line[y][x] = pc98_digital_rgb(color);
+                }
+            } else {
+                for (unsigned sx = 0; sx < font_cols; sx++) {
+                    if (!(bits & (1u << (font_cols - 1u - sx))))
+                        continue;
+                    /* One font dot spans cell_dots/8 screen dots: 1 normally, 2
+                     * in the 16-dot character mode and 3.5 on the PC-H98S high-
+                     * resolution screen. */
+                    const unsigned cell = col + half;
+                    const unsigned x0   = cell * cell_dots + (sx * cell_dots) / 8u + ox;
+                    const unsigned x1   = cell * cell_dots + ((sx + 1u) * cell_dots) / 8u + ox;
+                    for (unsigned x = x0; x < x1 && x < width; x++)
+                        d->monitor->target_buffer->line[y][x] = pc98_digital_rgb(color);
+                }
             }
             last_underline = underline;
         }
@@ -1601,7 +1713,10 @@ pc98_render_text(pc98_86box_t *d, const upd7220_t *g,
     const unsigned oy = d->layout.text_dy;
     pc98_video_t *v = &d->core;
     unsigned      pitch, cols, lr, widthmul, char_size;
-    const unsigned cell_dots = pc98_text_cycle_dots(d);
+    /* The PC-H98S high-resolution text cycle carries two characters, each 14
+     * dots wide, so its 40 cycles hold the 80 columns of a line. */
+    const unsigned per_cycle = (d->ipl_h98s && (g->mode & 0x08u)) ? 2u : 1u;
+    const unsigned cell_dots = pc98_text_cycle_dots(d) / per_cycle;
     const int     cursor_on = pc98_cursor_phase(d, g);
     const int     blink_off = pc98_attribute_blink_off(d, g);
     unsigned      back_y    = 0;
@@ -1612,8 +1727,10 @@ pc98_render_text(pc98_86box_t *d, const upd7220_t *g,
     if (pitch > 80u)
         pitch = 80u;
     /* AW is the number of display cycles per line; the pitch can be longer
-     * (the PC-H98S scans 40 of its 80-column rows at 28 dots per cycle). */
-    cols = (g->aw && g->aw < pitch) ? g->aw : pitch;
+     * (the PC-H98S scans its 80 columns as 40 cycles of two 14-dot cells). */
+    cols = ((g->aw && g->aw < pitch) ? g->aw : pitch) * per_cycle;
+    if (cols > pitch)
+        cols = pitch;
     lr = g->lr ? g->lr : 16u;
     if (lr > 32u)
         lr = 32u;
@@ -1656,11 +1773,11 @@ pc98_render_text(pc98_86box_t *d, const upd7220_t *g,
             const uint32_t source_base = (area.sad + (source_line / lr) * pitch) & 0x0fffu;
 
             pc98_render_text_scanline(d, g, source_base, cols, widthmul, cell_dots,
-                                      lr, char_size, source_line % lr, y + oy,
+                                      lr, char_size, source_line % lr, 0u, y + oy,
                                       cursor_on, blink_off);
             if (doubled && (y + 1u) < last)
                 pc98_render_text_scanline(d, g, source_base, cols, widthmul, cell_dots,
-                                          lr, char_size, source_line % lr, y + 1u,
+                                          lr, char_size, source_line % lr, 1u, y + 1u,
                                           cursor_on, blink_off);
         }
         /* A zero-length text area is empty and introduces no gap. */
@@ -2773,6 +2890,10 @@ pc98_init(const device_t *info)
         return NULL;
     }
 
+    /* The 24-dot kanji font is optional: without it the high-resolution text
+     * screen keeps using the 16-dot FONT.ROM image. */
+    load_font24(d);
+
     d->core.model = (pc98_model_t) info->local;
     /* The BX4 has the PEGC too: its ITF turns on 256-colour mode (6Ah <- 07h,
      * 21h), sets E0102h = 1 and tests 512 KiB of linear VRAM at F00000h
@@ -3129,6 +3250,8 @@ pc98_close(void *priv)
     free(d->firmware_banks);
     free(d->shadow_ram);
     free(d->linear_graphics);
+    free(d->font24);
+    free(d->font24_have);
     d->ipl          = NULL;
     d->core.ipl_rom = NULL;
     pc98_video_destroy(&d->core);
