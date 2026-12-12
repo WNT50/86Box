@@ -452,6 +452,12 @@ typedef struct pc98_mb_t {
      * takes the high-resolution cold-boot branch, after which the CRTT strap
      * (port 33h bit 3) reads clear for the rest of the boot. */
     uint8_t    h98s_disp_mode;
+    /* PC-H98S backup memory behind ports 864h/866h.  The ITF checks it at
+     * F800:0BE1 by writing every position with FFh, AAh, 55h and 00h and
+     * reading it back; 866h restarts the address counter.  Its result is
+     * stored in EEPROM page 1F byte 1Ch and reported as BUM ERROR. */
+    uint8_t    h98s_bum[0x100];
+    uint8_t    h98s_bum_index;
     /* PC-H98S SASI host (ports 80h/82h).  The ITF carries its own driver, so
      * this only needs the protocol core and a backing store - no board ROM. */
     pc98_sasi_t *sasi;
@@ -4582,6 +4588,32 @@ pc98_h98s_mode_out(uint16_t port, uint8_t val, void *priv)
     d->h98s_disp_mode = val;
 }
 
+/* PC-H98S backup memory.  864h is the data port and walks its 256-byte
+ * window on every access; 866h restarts the walk.  The ITF data-inversion
+ * test at F800:0BE1 writes each position with FFh, AAh, 55h and 00h and
+ * compares the read back, and reports BUM ERROR through EEPROM page 1F when
+ * the two differ. */
+static uint8_t
+pc98_h98s_bum_in(uint16_t port, void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+
+    if (port == 0x866u)
+        return 0x00;
+    return d->h98s_bum[d->h98s_bum_index++];
+}
+
+static void
+pc98_h98s_bum_out(uint16_t port, uint8_t val, void *priv)
+{
+    pc98_mb_t *d = (pc98_mb_t *) priv;
+
+    if (port == 0x866u)
+        d->h98s_bum_index = 0;
+    else
+        d->h98s_bum[d->h98s_bum_index++] = val;
+}
+
 static uint8_t
 pc98_h98s_sasi_in(uint16_t port, void *priv)
 {
@@ -4989,6 +5021,10 @@ pc98_install_io(pc98_mb_t *d)
         io_sethandler(0x0431, 1, pc98_h98s_disp_in, NULL, NULL,
                       pc98_h98s_disp_out, NULL, NULL, d);
         io_sethandler(0x0467, 1, NULL, NULL, NULL, pc98_h98s_mode_out, NULL, NULL, d);
+        io_sethandler(0x0864, 1, pc98_h98s_bum_in, NULL, NULL,
+                      pc98_h98s_bum_out, NULL, NULL, d);
+        io_sethandler(0x0866, 1, pc98_h98s_bum_in, NULL, NULL,
+                      pc98_h98s_bum_out, NULL, NULL, d);
         io_sethandler(0x0468, 1, pc98_memsw_in, pc98_memsw_inw, NULL,
                       pc98_memsw_out, pc98_memsw_outw, NULL, d);
         io_sethandler(0x046a, 1, NULL, NULL, NULL, pc98_memsw_ctrl_out, NULL, NULL, d);
@@ -5167,6 +5203,8 @@ pc98_mb_reset(void *priv)
     d->sys_port_c = PC98_SYS_C_RESET;
     d->h98s_disp_ctrl = 0;
     d->h98s_disp_mode = 0;
+    memset(d->h98s_bum, 0x00, sizeof(d->h98s_bum));
+    d->h98s_bum_index = 0;
     d->rtc_ctrl     = 0;
     d->rtc_ext_mode = 0;
     d->cal_irq_ctrl = 0;
