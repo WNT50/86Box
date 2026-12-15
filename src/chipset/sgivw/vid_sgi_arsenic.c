@@ -539,10 +539,10 @@ arsenic_blit_frame(ars_t *dev)
         height = size_h;
 
     /* Never write outside the frame buffer the renderer gave us. */
-    if (width > buffer32->w)
-        width = buffer32->w;
-    if (height > buffer32->h)
-        height = buffer32->h;
+    if (width > dev->monitor->target_buffer->w)
+        width = dev->monitor->target_buffer->w;
+    if (height > dev->monitor->target_buffer->h)
+        height = dev->monitor->target_buffer->h;
 
     /* FRM_CONTROL bit 1 selects linear scanout.  With it clear the frame
        buffer starts with a table of 16-bit tile addresses: entry i holds the
@@ -581,12 +581,12 @@ arsenic_blit_frame(ars_t *dev)
                         continue;
 
                     for (int c = 0; c < 512; c++)
-                        buffer32->line[py][(t * 512) + c] = arsenic_index_pixel(dev, src[c]);
+                        dev->monitor->target_buffer->line[py][(t * 512) + c] = arsenic_index_pixel(dev, src[c]);
                 }
             }
         }
 
-        video_blit_memtoscreen(0, 0, width, height);
+        video_blit_memtoscreen_monitor(0, 0, width, height, dev->monitor);
         return;
     }
 
@@ -618,7 +618,7 @@ arsenic_blit_frame(ars_t *dev)
                 if ((py >= height) || (px >= width))
                     continue;
 
-                buffer32->line[py][px] = arsenic_pixel(dev, base, pos);
+                dev->monitor->target_buffer->line[py][px] = arsenic_pixel(dev, base, pos);
             }
         }
 
@@ -629,19 +629,19 @@ arsenic_blit_frame(ars_t *dev)
        toggle and a settings restart both call reset_screen_size(), which
        drops it to the unscaled default), so re-assert the mode every time
        the OSD asks for a resize, not only when the mode itself changed. */
-    if ((monitors[monitor_index_global].mon_xsize != width) ||
-        (monitors[monitor_index_global].mon_ysize != height) ||
-        video_force_resize_get_monitor(monitor_index_global)) {
-        monitors[monitor_index_global].mon_xsize = width;
-        monitors[monitor_index_global].mon_ysize = height;
+    if ((dev->monitor->mon_xsize != width) ||
+        (dev->monitor->mon_ysize != height) ||
+        video_force_resize_get_monitor(dev->monitor)) {
+        dev->monitor->mon_xsize = width;
+        dev->monitor->mon_ysize = height;
 
-        set_screen_size_monitor(width, height, monitor_index_global);
-        video_force_resize_set_monitor(0, monitor_index_global);
+        set_screen_size_monitor(width, height, dev->monitor);
+        video_force_resize_set_monitor(0, dev->monitor);
     }
 
-    arsenic_draw_cursor(dev, buffer32->line, width, height);
+    arsenic_draw_cursor(dev, dev->monitor->target_buffer->line, width, height);
 
-    video_blit_memtoscreen(0, 0, width, height);
+    video_blit_memtoscreen_monitor(0, 0, width, height, dev->monitor);
 }
 /* Field rates the DBE can be programmed for, from the dot clock PLL and the
    total raster size: f = refclk * M / (N * 2^P) / (htotal * vtotal).  The
@@ -922,6 +922,8 @@ static void *
 arsenic_init(const device_t *info)
 {
     ars_t *dev = calloc(1, sizeof(ars_t));
+
+    dev->monitor = video_monitor_pending;
 
     /* SGI 1600SW flat panel (display option connector): its DDC bus is
        separate from the CRT one and only answers with the panel EDID. */
