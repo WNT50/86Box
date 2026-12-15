@@ -17,7 +17,9 @@
 #pragma once
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <86box/video.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,6 +120,7 @@
 
 typedef struct ars_t
 {
+    monitor_t   *monitor;
     uint32_t regs[VW_ARS_IO_DECODE_MAX + sizeof(uint32_t)];
     pc_timer_t   retrace_timer;
     pc_timer_t   blit_timer;
