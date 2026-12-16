@@ -700,7 +700,7 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
     if (machine_s->init == machine_pc9801vx_init && ((cpu_s->rspeed != 8000000 && cpu_s->rspeed != 10000000) || cpu_s->multi != 1.0))
         return 0;
 
-    if ((machine_s->init == machine_pc9801da_init) || (machine_s->init == machine_pc9801h98s_init)) {
+    if (machine_s->init == machine_pc9801da_init) {
         const device_t *cfg_device = machine_get_device(machine);
         const int       upgraded   = cfg_device && config_get_int(cfg_device->name, "skip_timer_checks", 0);
 
@@ -709,6 +709,11 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
         if (upgraded && cpu_is_486_upgrade(cpu_family, cpu_s))
             return 1;
     }
+
+    /* The PC-H98S is a 486 machine: its 486 choices are not gated by a
+       firmware timer-check workaround. */
+    if ((machine_s->init == machine_pc9801h98s_init) && cpu_is_486_upgrade(cpu_family, cpu_s))
+        return 1;
 
     if (machine_s->init == machine_pc9801bx4_init) {
         /* NEC's BX4/U2 has DX2-66; Intel DX4-100 is its documented ODP.

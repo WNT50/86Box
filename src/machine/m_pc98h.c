@@ -90,12 +90,6 @@ static const device_config_t pc9801h98s_config[] = {
         .default_int = 1
     },
     {
-        .name        = "skip_timer_checks",
-        .description = "Skip BIOS timer checks (CPU upgrades)",
-        .type        = CONFIG_BINARY,
-        .default_int = 1
-    },
-    {
         .name = "",
         .type = CONFIG_ADVANCED
     },
