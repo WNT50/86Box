@@ -267,27 +267,6 @@ static const uint8_t arsenic_lcd_edid[128] = {
 /* One frame buffer pixel in 86Box's XXRRGGBB format.  The colour mode in the
    WID table (bits 4..2 of mode_regs[0]) says how a pixel is laid out: the
    Linux driver uses I8 for 8 bpp, RGBA5 for 16 bpp and RGB8 for 32 bpp. */
-/* The boot screen bitmap in ntoskrnl.exe (bitmap 1, 640x480, 4 bpp RLE)
-   carries this sixteen-entry palette; the tools that replace boot screens
-   call patching it "injecting the palette".  The boot video path never
-   programs the colour map with it, so the scanout has to use it while that
-   mode is up: entry 15 is the white background, 9 the grey status bar and
-   12 the blue progress blocks. */
-static const uint32_t ars_boot_palette[16] = {
-    0xff000000, 0xff00299c, 0xff3a6ea5, 0xff0073de,
-    0xff808080, 0xffd85a00, 0xffd73b00, 0xff0099ff,
-    0xffefbe9a, 0xffc0c0c0, 0xffff3300, 0xff008600,
-    0xffffce00, 0xff282820, 0xffd85e00, 0xffffffff
-};
-
-static int
-ars_boot_mode(ars_t *dev)
-{
-    return ((dev->fb_bpp == 1) &&
-            ((dev->regs[VW_ARS_REG_FB_PARAMS] & 0x1f) == 0) &&
-            (((dev->regs[VW_ARS_REG_FB_HEIGHT] >> 16) & 0xffff) == 480));
-}
-
 static uint32_t
 arsenic_pixel(ars_t *dev, uint32_t base, uint32_t pos)
 {
@@ -344,9 +323,6 @@ arsenic_pixel(ars_t *dev, uint32_t base, uint32_t pos)
 
         default: {
             uint8_t idx = mem_readb_phys(base + pos);
-
-            if (ars_boot_mode(dev))
-                return ars_boot_palette[idx & 0x0f];
 
             v = dev->regs[VW_ARS_REG_COLOR_MAP_START + idx];
 
