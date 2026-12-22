@@ -166,10 +166,11 @@ arsenic_mmio_read32(uint32_t addr, void* priv)
 
         case VW_ARS_REG_COLOR_MAP_FIFO_STATUS:
             /* Free room in the colour map FIFO.  Linux sgivwfb waits for
-               this to be non-zero; the Windows NT HAL counts the room down
-               and wants 0 or at least 0x30, so 0x10 leaves it spinning
-               forever.  The FIFO is 48 entries deep: report it as empty. */
-            ret = 0x00000030;
+               this to be non-zero, the Windows NT HAL leaves its loop when
+               it reads 0 or at least 0x30, and the SGI bootvid keeps
+               waiting while the value is 0x30 or less.  Report the FIFO as
+               having room so all three get past the wait. */
+            ret = 0x0000003F;
             break;
 
         default:
