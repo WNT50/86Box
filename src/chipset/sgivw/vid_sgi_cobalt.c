@@ -49,55 +49,215 @@ cobalt_gfx_log(const char *fmt, ...)
 #    define cobalt_gfx_log(fmt, ...)
 #endif
 
+/* Rendering engine aperture.  SGCOMP uses these parts of it:
+     0x8000..0xBFF8 (2048 entries) and 0xC000..0xC1F8 (64 entries)
+              page address tables; an entry holds the low 24 bits of the
+              physical address XORed with the page number
+     0xC010   descriptor/base register written by 0x230458: low 21 bits
+              physical address, bit 26 control
+     0x10000  write: packet page << 12 | flags (0x800 starts the engine);
+              init 0xFFFFF040.  read: the page of the packet that finished,
+              and (bits 23:12) the scanline in asGetScanline
+     0x10008  doorbell, written 0x400
+     0x10018  event status: low 7 bits plus a 0x40 acknowledge bit; the engine
+              interrupt handler accepts bits 0x60000000 and writes 0 to clear.
+              Bit 31 is the idle status read before a context switch, which
+              the driver then clears by writing 0x7FFFFFFF
+     0x1001C  status byte (bit 0 tested in the retrace handler)
+     0x10020/0x10024  interrupt mask (0x60000000 / 0x00FFFFFF)
+     0x185C0/0x185C8  shadow images of the packet page and flags, read when
+              0x10000 reads back as zero
+     0x18800  write-only value taken from the old RNode on a context switch
+   A started packet is reported finished immediately after a short delay:
+   nothing is fetched or executed yet. */
+#define CO_GFX_CTRL_BASE        0x10000
+#define CO_GFX_CTRL_SIZE        0x30
+#define CO_GFX_REG_PKT          (0x00 / 4)   /* 0x10000 */
+#define CO_GFX_REG_DOORBELL     (0x08 / 4)   /* 0x10008 */
+#define CO_GFX_REG_EVENT        (0x18 / 4)   /* 0x10018 */
+#define CO_GFX_REG_STATUS       (0x1C / 4)   /* 0x1001C */
+
+#define CO_GFX_TLB1_BASE        0x8000
+#define CO_GFX_TLB1_ENTRIES     (0x4000 / 8)
+#define CO_GFX_TLB2_BASE        0xC000
+#define CO_GFX_TLB2_ENTRIES     (0x200 / 8)
+#define CO_GFX_REG_C010         0xC010
+#define CO_GFX_SHADOW_BASE      0x185C0
+#define CO_GFX_REG_18800        0x18800
+
+#define CO_GFX_PKT_FLAG_GO      0x00000800
+#define CO_GFX_DOORBELL_KICK    0x00000400
+#define CO_GFX_EVENT_IRQ_BITS   0x60000000
+#define CO_GFX_EVENT_DONE       0x40000000
+#define CO_GFX_EVENT_IDLE       0x80000000
+
+static void
+cobalt_gfx_complete(void *priv)
+{
+    co_t *dev = priv;
+
+    dev->gfx.busy = 0;
+    dev->gfx.ctrl[CO_GFX_REG_EVENT] |= CO_GFX_EVENT_DONE;
+
+    cobalt_gfx_log("CO: GFX done: page=%05X event=%08X INTIN %d\n",
+                   dev->gfx.pkt_page, dev->gfx.ctrl[CO_GFX_REG_EVENT],
+                   VW_CO_APIC_RE);
+    ioapic_intin_irq(VW_CO_APIC_RE, 0, 1);
+}
+
+static void
+cobalt_gfx_start(co_t *dev, uint32_t page)
+{
+    if (dev->gfx.busy) {
+        cobalt_gfx_log("CO: GFX start ignored, page=%05X still busy\n", dev->gfx.pkt_page);
+        return;
+    }
+
+    dev->gfx.busy = 1;
+    dev->gfx.pkt_page = page & 0xFFFFF;
+    dev->gfx.ctrl[CO_GFX_REG_EVENT] &= ~CO_GFX_EVENT_IRQ_BITS;
+
+    cobalt_gfx_log("CO: GFX start: page=%05X ctrl=%08X\n",
+                   dev->gfx.pkt_page, dev->gfx.ctrl[CO_GFX_REG_PKT]);
+
+    timer_set_delay_u64(&dev->gfx.complete_timer, TIMER_USEC * 50);
+}
+
+static int
+cobalt_gfx_tlb_index(uint32_t off, int *entry)
+{
+    if ((off >= CO_GFX_TLB1_BASE) && (off < (CO_GFX_TLB1_BASE + CO_GFX_TLB1_ENTRIES * 8))) {
+        *entry = (int) ((off - CO_GFX_TLB1_BASE) >> 3);
+        return 1;
+    }
+    if ((off >= CO_GFX_TLB2_BASE) && (off < (CO_GFX_TLB2_BASE + CO_GFX_TLB2_ENTRIES * 8))) {
+        *entry = CO_GFX_TLB1_ENTRIES + (int) ((off - CO_GFX_TLB2_BASE) >> 3);
+        return 1;
+    }
+    return 0;
+}
+
 static void
 cobalt_gfx_mmio_write8(uint32_t addr, uint8_t val, void* priv)
 {
-    cobalt_gfx_log("CO: GFX [W08] [%X] <-- %X\n", addr, val);
+    cobalt_gfx_log("CO: GFX [W08] [%08X] <-- %02X\n", addr & 0x001FFFFF, val);
 }
 
 static void
 cobalt_gfx_mmio_write16(uint32_t addr, uint16_t val, void* priv)
 {
-    cobalt_gfx_log("CO: GFX [W16] [%X] <-- %X\n", addr, val);
+    cobalt_gfx_log("CO: GFX [W16] [%08X] <-- %04X\n", addr & 0x001FFFFF, val);
 }
 
 static void
 cobalt_gfx_mmio_write32(uint32_t addr, uint32_t val, void* priv)
 {
-    cobalt_gfx_log("CO: GFX [W32] [%X] <-- %X\n", addr, val);
+    co_t    *dev = priv;
+    uint32_t off = addr & 0x001FFFFF;   /* aperture offset (base 0xC8000000) */
+    int      entry;
+
+    if (off == CO_GFX_REG_C010) {
+        dev->gfx.c010 = val;
+        cobalt_gfx_log("CO: GFX [W32] [%08X] <-- %08X\n", off, val);
+        return;
+    }
+
+    if (cobalt_gfx_tlb_index(off, &entry)) {
+        dev->gfx.tlb[entry] = val;
+        return;
+    }
+
+    if ((off >= CO_GFX_SHADOW_BASE) && (off < (CO_GFX_SHADOW_BASE + 3 * 4))) {
+        dev->gfx.shadow[(off - CO_GFX_SHADOW_BASE) >> 2] = val;
+        return;
+    }
+
+    if (off == CO_GFX_REG_18800) {
+        dev->gfx.reg_18800 = val;
+        cobalt_gfx_log("CO: GFX [W32] [%08X] <-- %08X\n", off, val);
+        return;
+    }
+
+    if ((off < CO_GFX_CTRL_BASE) || (off >= (CO_GFX_CTRL_BASE + CO_GFX_CTRL_SIZE)))
+        return;
+
+    cobalt_gfx_log("CO: GFX [W32] [%08X] <-- %08X\n", off, val);
+
+    switch (off - CO_GFX_CTRL_BASE) {
+        case CO_GFX_REG_PKT * 4:
+            dev->gfx.ctrl[CO_GFX_REG_PKT] = val;
+            if (val & CO_GFX_PKT_FLAG_GO)
+                cobalt_gfx_start(dev, val >> 12);
+            break;
+
+        case CO_GFX_REG_DOORBELL * 4:
+            dev->gfx.ctrl[CO_GFX_REG_DOORBELL] = val;
+            if (val & CO_GFX_DOORBELL_KICK)
+                cobalt_gfx_start(dev, dev->gfx.ctrl[CO_GFX_REG_PKT] >> 12);
+            break;
+
+        case CO_GFX_REG_EVENT * 4:
+            /* The engine interrupt handler and the context switch clear the
+               event register by writing zero or all ones. */
+            dev->gfx.ctrl[CO_GFX_REG_EVENT] = 0;
+            ioapic_intin_irq(VW_CO_APIC_RE, 0, 0);
+            break;
+
+        default:
+            dev->gfx.ctrl[(off - CO_GFX_CTRL_BASE) >> 2] = val;
+            break;
+    }
+}
+
+static uint32_t
+cobalt_gfx_read(uint32_t addr, void* priv)
+{
+    co_t    *dev = priv;
+    uint32_t off = addr & 0x001FFFFF;
+    uint32_t val = 0;
+    int      entry;
+
+    if (off == CO_GFX_REG_C010)
+        val = dev->gfx.c010;
+    else if (cobalt_gfx_tlb_index(off, &entry))
+        val = dev->gfx.tlb[entry];
+    else if ((off >= CO_GFX_SHADOW_BASE) && (off < (CO_GFX_SHADOW_BASE + 3 * 4)))
+        val = dev->gfx.shadow[(off - CO_GFX_SHADOW_BASE) >> 2];
+    else if (off == CO_GFX_REG_18800)
+        val = dev->gfx.reg_18800;
+    else if ((off >= CO_GFX_CTRL_BASE) && (off < (CO_GFX_CTRL_BASE + CO_GFX_CTRL_SIZE)))
+        val = dev->gfx.ctrl[(off - CO_GFX_CTRL_BASE) >> 2];
+
+    if (off == CO_GFX_CTRL_BASE + CO_GFX_REG_EVENT * 4) {
+        /* Bit 31 is the engine idle status polled before a context switch. */
+        val &= ~CO_GFX_EVENT_IDLE;
+        if (!dev->gfx.busy)
+            val |= CO_GFX_EVENT_IDLE;
+    }
+
+    /* The retrace and interrupt handlers poll the status registers. */
+    if ((off != CO_GFX_CTRL_BASE + CO_GFX_REG_STATUS * 4) && (off != CO_GFX_CTRL_BASE + CO_GFX_REG_EVENT * 4))
+        cobalt_gfx_log("CO: GFX [R32] [%08X] --> %08X\n", off, val);
+
+    return val;
 }
 
 static uint8_t
 cobalt_gfx_mmio_read8(uint32_t addr, void* priv)
 {
-    uint8_t ret;
-
-    ret = 0;
-
-    cobalt_gfx_log("CO: GFX [R8] [%X] --> %X\n", addr, ret);
-    return ret;
+    return (uint8_t) (cobalt_gfx_read(addr & ~3u, priv) >> ((addr & 3) * 8));
 }
 
 static uint16_t
 cobalt_gfx_mmio_read16(uint32_t addr, void* priv)
 {
-    uint16_t ret;
-
-    ret = 0;
-
-    cobalt_gfx_log("CO: GFX [R16] [%X] --> %X\n", addr, ret);
-    return ret;
+    return (uint16_t) (cobalt_gfx_read(addr & ~3u, priv) >> ((addr & 2) * 8));
 }
 
 static uint32_t
 cobalt_gfx_mmio_read32(uint32_t addr, void* priv)
 {
-    uint32_t ret;
-
-    ret = 0;
-
-    cobalt_gfx_log("CO: GFX [R32] [%X] --> %X\n", addr, ret);
-    return ret;
+    return cobalt_gfx_read(addr, priv);
 }
 
 static void
@@ -179,6 +339,7 @@ cobalt_gfx_init(co_t *dev)
                     MEM_MAPPING_EXTERNAL,
                     dev);
 
+    timer_add(&dev->gfx.complete_timer, cobalt_gfx_complete, dev, 0);
     timer_add(&dev->gfx.vblank_timer, co_vblank, dev, 1);
     timer_add(&dev->gfx.vblank_low_timer, co_vblank_drop, dev, 1);
     timer_set_delay_u64(&dev->gfx.vblank_timer, TIMER_USEC * 16666);

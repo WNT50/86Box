@@ -522,44 +522,38 @@ arsenic_blit_frame(ars_t *dev)
         height = dev->monitor->target_buffer->h;
 
     /* FRM_CONTROL bit 1 selects linear scanout.  With it clear the frame
-       buffer starts with a table of 16-bit tile addresses: entry i holds the
-       top 16 bits of a 512-byte by 128-line tile, laid out as
-       (height + 127) / 128 blocks of FRM_SIZE_TILE tiles.  The Windows NT
-       setup program uses this form for its 1024x768 mode, so scanning
-       linearly from the table address would show the table and then whatever
-       guest data follows it. */
+       buffer starts with a table of 16-bit entries, each holding the top 16
+       bits of a 64 KB tile address.  The Windows NT 4.0 setup program uses
+       this form for its 1024x768 mode: it draws ordinary 1024-byte lines
+       and lists the tiles from top to bottom, so entry i holds screen lines
+       [i * rows, i * rows + rows) with rows = 64 KB / line pitch (a dump of
+       the frame buffer matched entry i, byte offset o, to line i * 64 +
+       o / 1024 for every sample taken).  Reading a tile as 128 lines of
+       512 bytes splits every line in two.  The table is not linear frame
+       buffer data either, so scanning from its address would show the
+       table and then whatever guest data follows it. */
     if (((fb & 0x00000002) == 0) && (dev->fb_bpp == 1) && (tiles > 0)) {
-        int blocks = (height + 127) / 128;
-        int b, t;
+        int rows = 65536 / dev->fb_stride;
+        int y    = 0;
+        int i;
 
-        for (b = 0; b < blocks; b++) {
-            for (t = 0; t < tiles; t++) {
-                uint16_t entry;
-                uint32_t taddr;
-                int      r;
+        for (i = 0; (i < 4096) && (y < height); i++) {
+            uint32_t taddr = (uint32_t) mem_readw_phys(base + (uint32_t) i * 2) << 16;
+            int      r;
 
-                if (((t + 1) * 512) > width)
-                    break;
+            if (taddr == 0)
+                continue;
 
-                entry = mem_readw_phys(base + (uint32_t) (b * tiles + t) * 2);
-                taddr = (uint32_t) entry << 16;
-                if (taddr == 0)
+            for (r = 0; (r < rows) && (y < height); r++, y++) {
+                const uint8_t *src = mem_phys_ptr(taddr + (uint32_t) r * (uint32_t) dev->fb_stride,
+                                                  (uint32_t) dev->fb_stride);
+                int             c;
+
+                if (src == NULL)
                     continue;
 
-                for (r = 0; r < 128; r++) {
-                    int            py = (b * 128) + r;
-                    const uint8_t *src;
-
-                    if (py >= height)
-                        break;
-
-                    src = mem_phys_ptr(taddr + (uint32_t) r * 512, 512);
-                    if (src == NULL)
-                        continue;
-
-                    for (int c = 0; c < 512; c++)
-                        dev->monitor->target_buffer->line[py][(t * 512) + c] = arsenic_index_pixel(dev, src[c]);
-                }
+                for (c = 0; (c < dev->fb_stride) && (c < width); c++)
+                    dev->monitor->target_buffer->line[y][c] = arsenic_index_pixel(dev, src[c]);
             }
         }
 
