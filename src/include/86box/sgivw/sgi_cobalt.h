@@ -113,6 +113,7 @@ typedef struct co_t
     mem_mapping_t gfx_mapping;
     mem_mapping_t gfx_mapping_interrupt_status;
     mem_mapping_t gfx_pkt_win_mapping;
+    mem_mapping_t gfx_pkt_win_c_mapping;
     mem_mapping_t gfx_fb_win_mapping;
     struct {
         uint32_t regs[VW_CO_CPU_REGS_SIZE / sizeof(uint32_t)];
