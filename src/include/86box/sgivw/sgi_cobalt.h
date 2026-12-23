@@ -124,6 +124,15 @@ typedef struct co_t
     } mem;
     struct {
         uint32_t   interrupt_status;
+        /* Rendering engine aperture state (vid_sgi_cobalt.c). */
+        uint32_t   ctrl[0x30 / sizeof(uint32_t)];   /* 0x10000.. */
+        uint32_t   shadow[3];                       /* 0x185C0.. */
+        uint32_t   tlb[(0x4000 + 0x200) / 8];        /* 0x8000..0xC200 */
+        uint32_t   c010;                             /* 0xC010 descriptor/base */
+        uint32_t   reg_18800;                        /* 0x18800 context switch value */
+        uint32_t   busy;                             /* packet in flight */
+        uint32_t   pkt_page;                         /* page of the packet in flight */
+        pc_timer_t complete_timer;
         pc_timer_t vblank_timer;
         pc_timer_t vblank_low_timer;
     } gfx;
