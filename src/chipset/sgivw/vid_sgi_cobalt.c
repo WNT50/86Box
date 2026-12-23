@@ -68,8 +68,8 @@ cobalt_gfx_log(const char *fmt, ...)
      0x185C0/0x185C8  shadow images of the packet page and flags, read when
               0x10000 reads back as zero
      0x18800  write-only value taken from the old RNode on a context switch
-   A started packet is reported finished immediately after a short delay:
-   nothing is fetched or executed yet. */
+   The engine walks the in-memory 32-byte-slot descriptor chain from the slot in
+   0x10000, clears bit 0 of each consumed descriptor and raises an interrupt. */
 #define CO_GFX_CTRL_BASE        0x10000
 #define CO_GFX_CTRL_SIZE        0x30
 #define CO_GFX_REG_PKT          (0x00 / 4)   /* 0x10000 */
@@ -91,18 +91,83 @@ cobalt_gfx_log(const char *fmt, ...)
 #define CO_GFX_EVENT_DONE       0x40000000
 #define CO_GFX_EVENT_IDLE       0x80000000
 
+static uint32_t
+cobalt_gfx_pkt_win_ram(co_t *dev, uint32_t addr);
+
+static uint32_t
+cobalt_gfx_slot_read32(co_t *dev, uint32_t slot)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram(dev, 0x80000000u + (slot << 5));
+
+    if (ram + 4 > (uint32_t) mem_ram_size())
+        return 0;
+    return mem_readl_phys(ram);
+}
+
+static void
+cobalt_gfx_slot_write32(co_t *dev, uint32_t slot, uint32_t val)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram(dev, 0x80000000u + (slot << 5));
+
+    if (ram + 4 <= (uint32_t) mem_ram_size())
+        mem_writel_phys(ram, val);
+}
+
+static void
+cobalt_gfx_set_shadows(co_t *dev, uint32_t slot)
+{
+    uint32_t off20 = (slot << 5) & 0xFFFFFu;
+
+    dev->gfx.shadow[0] = 0x800u | (off20 >> 12);
+    dev->gfx.shadow[2] = (slot << 12) | (off20 & 0xFFFu);
+}
+
 static void
 cobalt_gfx_complete(void *priv)
 {
     co_t *dev = priv;
+    uint32_t slot = dev->gfx.pkt_page;
+    int count = 0;
+
+    while (count < 512) {
+        uint32_t desc = cobalt_gfx_slot_read32(dev, slot);
+        uint32_t next;
+
+        if (!(desc & 1) || slot == 0 || slot >= 0x80000)
+            break;
+
+        next = desc >> 12;
+        /* Clear the pending bit in the in-memory descriptor; SGCOMP spins on it. */
+        cobalt_gfx_slot_write32(dev, slot, desc & ~1u);
+
+        cobalt_gfx_log("CO: GFX chain slot=%05X desc=%08X next=%05X\n",
+                       slot, desc, next);
+
+        if (next == slot || next == 0 || next >= 0x80000)
+            break;
+
+        slot = next;
+        count++;
+    }
+
+    if (count >= 512 && (cobalt_gfx_slot_read32(dev, slot) & 1)) {
+        dev->gfx.pkt_page = slot;
+        cobalt_gfx_set_shadows(dev, slot);
+        timer_set_delay_u64(&dev->gfx.complete_timer, TIMER_USEC * 20);
+        return;
+    }
 
     dev->gfx.busy = 0;
-    dev->gfx.ctrl[CO_GFX_REG_EVENT] |= CO_GFX_EVENT_DONE;
+    dev->gfx.pkt_page = slot;
+    dev->gfx.ctrl[CO_GFX_REG_PKT] = (slot << 12) | 0x400;
 
-    cobalt_gfx_log("CO: GFX done: page=%05X event=%08X INTIN %d\n",
-                   dev->gfx.pkt_page, dev->gfx.ctrl[CO_GFX_REG_EVENT],
-                   VW_CO_APIC_RE);
-    ioapic_intin_irq(VW_CO_APIC_RE, 0, 1);
+    if (!count)
+        return;
+
+    cobalt_gfx_set_shadows(dev, slot);
+    dev->gfx.ctrl[CO_GFX_REG_EVENT] |= 0x20000000;
+
+    ioapic_intin_irq(VW_CO_APIC_RE, 1, 1);
 }
 
 static void
@@ -114,18 +179,22 @@ cobalt_gfx_start(co_t *dev, uint32_t page)
     }
 
     dev->gfx.busy = 1;
-    dev->gfx.pkt_page = page & 0xFFFFF;
+    dev->gfx.pkt_page = page & 0x7FFFF;
+    cobalt_gfx_set_shadows(dev, dev->gfx.pkt_page);
     dev->gfx.ctrl[CO_GFX_REG_EVENT] &= ~CO_GFX_EVENT_IRQ_BITS;
 
     cobalt_gfx_log("CO: GFX start: page=%05X ctrl=%08X\n",
                    dev->gfx.pkt_page, dev->gfx.ctrl[CO_GFX_REG_PKT]);
 
-    timer_set_delay_u64(&dev->gfx.complete_timer, TIMER_USEC * 50);
+    timer_set_delay_u64(&dev->gfx.complete_timer, TIMER_USEC * 20);
 }
 
 static int
 cobalt_gfx_tlb_index(uint32_t off, int *entry)
 {
+    if ((off & 7) == 4)
+        return 0;
+
     if ((off >= CO_GFX_TLB1_BASE) && (off < (CO_GFX_TLB1_BASE + CO_GFX_TLB1_ENTRIES * 8))) {
         *entry = (int) ((off - CO_GFX_TLB1_BASE) >> 3);
         return 1;
@@ -200,7 +269,7 @@ cobalt_gfx_mmio_write32(uint32_t addr, uint32_t val, void* priv)
             /* The engine interrupt handler and the context switch clear the
                event register by writing zero or all ones. */
             dev->gfx.ctrl[CO_GFX_REG_EVENT] = 0;
-            ioapic_intin_irq(VW_CO_APIC_RE, 0, 0);
+            ioapic_intin_irq(VW_CO_APIC_RE, 1, 0);
             break;
 
         default:
@@ -275,9 +344,9 @@ cobalt_gfx_mmio_read32(uint32_t addr, void* priv)
 static uint32_t
 cobalt_gfx_pkt_win_ram(co_t *dev, uint32_t addr)
 {
-    uint32_t off = addr - CO_GFX_PKT_WIN_BASE;
+    uint32_t slot = (addr - 0x80000000u) >> 20;
 
-    return ((dev->gfx.tlb[off >> 20] & 0x00FFFFFFu) << 12) + (off & 0xFFFFFu);
+    return ((dev->gfx.tlb[slot] & 0x00FFFFFFu) << 12) + (addr & 0xFFFFFu);
 }
 
 static uint8_t
@@ -287,7 +356,7 @@ cobalt_gfx_pkt_win_read8(uint32_t addr, void *priv)
 
     if ((uint64_t) ram >= (uint64_t) mem_ram_size())
         return 0xFF;
-    return mem_read_ram(ram, NULL);
+    return mem_readb_phys(ram);
 }
 
 static uint16_t
@@ -300,7 +369,7 @@ cobalt_gfx_pkt_win_read16(uint32_t addr, void *priv)
                            (cobalt_gfx_pkt_win_read8(addr + 1, priv) << 8));
     if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
         return 0xFFFF;
-    return mem_read_ramw(ram, NULL);
+    return mem_readw_phys(ram);
 }
 
 static uint32_t
@@ -313,7 +382,7 @@ cobalt_gfx_pkt_win_read32(uint32_t addr, void *priv)
                ((uint32_t) cobalt_gfx_pkt_win_read16(addr + 2, priv) << 16);
     if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
         return 0xFFFFFFFFu;
-    return mem_read_raml(ram, NULL);
+    return mem_readl_phys(ram);
 }
 
 static void
@@ -323,7 +392,7 @@ cobalt_gfx_pkt_win_write8(uint32_t addr, uint8_t val, void *priv)
 
     if ((uint64_t) ram >= (uint64_t) mem_ram_size())
         return;
-    mem_write_ram(ram, val, NULL);
+    mem_writeb_phys(ram, val);
 }
 
 static void
@@ -338,7 +407,7 @@ cobalt_gfx_pkt_win_write16(uint32_t addr, uint16_t val, void *priv)
     }
     if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
         return;
-    mem_write_ramw(ram, val, NULL);
+    mem_writew_phys(ram, val);
 }
 
 static void
@@ -353,7 +422,7 @@ cobalt_gfx_pkt_win_write32(uint32_t addr, uint32_t val, void *priv)
     }
     if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
         return;
-    mem_write_raml(ram, val, NULL);
+    mem_writel_phys(ram, val);
 }
 
 static uint32_t
@@ -369,7 +438,7 @@ cobalt_gfx_fb_win_read8(uint32_t addr, void *priv)
 
     if ((uint64_t) ram >= (uint64_t) mem_ram_size())
         return 0xFF;
-    return mem_read_ram(ram, NULL);
+    return mem_readb_phys(ram);
 }
 
 static uint16_t
@@ -379,7 +448,7 @@ cobalt_gfx_fb_win_read16(uint32_t addr, void *priv)
 
     if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
         return 0xFFFF;
-    return mem_read_ramw(ram, NULL);
+    return mem_readw_phys(ram);
 }
 
 static uint32_t
@@ -389,7 +458,7 @@ cobalt_gfx_fb_win_read32(uint32_t addr, void *priv)
 
     if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
         return 0xFFFFFFFFu;
-    return mem_read_raml(ram, NULL);
+    return mem_readl_phys(ram);
 }
 
 static void
@@ -399,7 +468,7 @@ cobalt_gfx_fb_win_write8(uint32_t addr, uint8_t val, void *priv)
 
     if ((uint64_t) ram >= (uint64_t) mem_ram_size())
         return;
-    mem_write_ram(ram, val, NULL);
+    mem_writeb_phys(ram, val);
 }
 
 static void
@@ -409,7 +478,7 @@ cobalt_gfx_fb_win_write16(uint32_t addr, uint16_t val, void *priv)
 
     if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
         return;
-    mem_write_ramw(ram, val, NULL);
+    mem_writew_phys(ram, val);
 }
 
 static void
@@ -419,7 +488,7 @@ cobalt_gfx_fb_win_write32(uint32_t addr, uint32_t val, void *priv)
 
     if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
         return;
-    mem_write_raml(ram, val, NULL);
+    mem_writel_phys(ram, val);
 }
 
 static void
@@ -504,6 +573,21 @@ cobalt_gfx_init(co_t *dev)
     mem_mapping_add(&dev->gfx_pkt_win_mapping,
                     CO_GFX_PKT_WIN_BASE,
                     CO_GFX_PKT_WIN_SIZE,
+                    cobalt_gfx_pkt_win_read8,
+                    cobalt_gfx_pkt_win_read16,
+                    cobalt_gfx_pkt_win_read32,
+                    cobalt_gfx_pkt_win_write8,
+                    cobalt_gfx_pkt_win_write16,
+                    cobalt_gfx_pkt_win_write32,
+                    NULL,
+                    MEM_MAPPING_EXTERNAL,
+                    dev);
+
+    /* Cobalt bus addresses 0xC0000000.. map through TLB1 slots 1024.. just like
+       0x80000000.. maps through slots 0..; SGCOMP maps descriptor pages there. */
+    mem_mapping_add(&dev->gfx_pkt_win_c_mapping,
+                    0xC0000000u,
+                    0x01000000u,
                     cobalt_gfx_pkt_win_read8,
                     cobalt_gfx_pkt_win_read16,
                     cobalt_gfx_pkt_win_read32,
