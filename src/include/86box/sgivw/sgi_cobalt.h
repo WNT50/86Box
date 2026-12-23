@@ -135,6 +135,16 @@ typedef struct co_t
         uint32_t   reg_18800;                        /* 0x18800 context switch value */
         uint32_t   busy;                             /* packet in flight */
         uint32_t   pkt_page;                         /* page of the packet in flight */
+        uint32_t   kick_pending;                     /* deferred doorbell while busy */
+        uint32_t   grm_tlb[4096];                    /* GRM stream-loaded page table (PFN) */
+        uint32_t   grm_desc[64];                     /* GRM descriptor words by descid */
+        uint32_t   g2d_solid;                        /* solid fill color state */
+        uint32_t   g2d_fg;                           /* 1bpp foreground color state */
+        uint32_t   g2d_in_quad;                      /* quad vertex batch active */
+        uint32_t   g2d_nverts;                       /* vertices in batch */
+        uint32_t   last_draw_seq;                    /* last drawn user packet serial */
+        float      g2d_vx[4];
+        float      g2d_vy[4];
         pc_timer_t complete_timer;
         pc_timer_t vblank_timer;
         pc_timer_t vblank_low_timer;
