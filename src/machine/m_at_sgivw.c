@@ -63,8 +63,11 @@ machine_sgivw_gpio_init(int is_320)
 
 /* The Windows NT display driver reaches the frame buffer through
    80000000h-87FFFFFFh, which behaves as a cache-inhibited alias of the first
-   128 MB of system memory.  Without the mapping those writes are dropped. */
+   128 MB of system memory.  Two windows are handled separately by the Cobalt
+   graphics device: 80000000h-80FFFFFFh (packet pool, translated through TLB1)
+   and 82000000h-82FFFFFFh (linear frame buffer window). */
 static mem_mapping_t sgivw_alias_mapping;
+static mem_mapping_t sgivw_alias_upper_mapping;
 
 static uint8_t
 sgivw_alias_read8(uint32_t addr, void *priv)
@@ -122,6 +125,13 @@ machine_at_sgivw_common_init(const machine_t *model, int is_320)
 
     pci_init(PCI_CONFIG_TYPE_1);
 
+    /* Lithium bridges translate the 0x80000000-0x83FFFFFF bus-local BAR pool
+       onto separate CPU physical windows (as halborg's _HalpTranslatePCIBusAddress
+       describes): bus 0 (Lithium B) by +0x74000000, bus 1 (Lithium A) by +0x70000000.
+       System RAM and I/O ports pass through with offset 0. */
+    pci_set_bus_mem_offset(0, 0x74000000);
+    pci_set_bus_mem_offset(1, 0x70000000);
+
     /* Lithium B bus #0 */
     pci_register_bus_slot(0, 0x04, PCI_CARD_SOUTHBRIDGE, 0, 0, 0, 0); /* PIIX4E */
 
@@ -143,7 +153,11 @@ machine_at_sgivw_common_init(const machine_t *model, int is_320)
         i8255x_set_bia(nic, sgivw_mac);
     }
 
-    mem_mapping_add(&sgivw_alias_mapping, 0x80000000, 0x08000000,
+    mem_mapping_add(&sgivw_alias_mapping, 0x81000000, 0x01000000,
+                    sgivw_alias_read8, sgivw_alias_read16, sgivw_alias_read32,
+                    sgivw_alias_write8, sgivw_alias_write16, sgivw_alias_write32,
+                    NULL, MEM_MAPPING_EXTERNAL, NULL);
+    mem_mapping_add(&sgivw_alias_upper_mapping, 0x83000000, 0x05000000,
                     sgivw_alias_read8, sgivw_alias_read16, sgivw_alias_read32,
                     sgivw_alias_write8, sgivw_alias_write16, sgivw_alias_write32,
                     NULL, MEM_MAPPING_EXTERNAL, NULL);
