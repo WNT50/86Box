@@ -4658,6 +4658,158 @@ mem_set_wp(uint64_t base, uint64_t size, uint8_t flags, uint8_t wp)
     mem_mapping_recalc(base, size, 0x00000000);
 }
 
+/* Optional address bias for mappings set or moved during a BAR register write
+   callback on an address-translating bus.  The mapping is placed at base + bias
+   in CPU physical space, while its handlers receive addr - bias (the bus-local
+   BAR address), so device handlers and their BAR-base range checks are left
+   unchanged.  Only handler-based mappings without exec memory are wrapped. */
+uint32_t mem_bar_mapping_bias = 0;
+
+typedef struct mem_bias_wrap {
+    struct mem_bias_wrap *next;
+    mem_mapping_t        *map;
+    uint32_t              bias;
+    void                 *priv;
+    uint8_t  (*read_b)(uint32_t addr, void *priv);
+    uint16_t (*read_w)(uint32_t addr, void *priv);
+    uint32_t (*read_l)(uint32_t addr, void *priv);
+    void     (*write_b)(uint32_t addr, uint8_t val, void *priv);
+    void     (*write_w)(uint32_t addr, uint16_t val, void *priv);
+    void     (*write_l)(uint32_t addr, uint32_t val, void *priv);
+} mem_bias_wrap_t;
+
+static mem_bias_wrap_t *mem_bias_wraps = NULL;
+
+static mem_bias_wrap_t *
+mem_bias_find(mem_mapping_t *map)
+{
+    for (mem_bias_wrap_t *bw = mem_bias_wraps; bw != NULL; bw = bw->next)
+        if (bw->map == map)
+            return bw;
+
+    return NULL;
+}
+
+static uint8_t
+mem_bias_read_b(uint32_t addr, void *priv)
+{
+    mem_bias_wrap_t *bw = priv;
+    return bw->read_b(addr - bw->bias, bw->priv);
+}
+
+static uint16_t
+mem_bias_read_w(uint32_t addr, void *priv)
+{
+    mem_bias_wrap_t *bw = priv;
+    return bw->read_w(addr - bw->bias, bw->priv);
+}
+
+static uint32_t
+mem_bias_read_l(uint32_t addr, void *priv)
+{
+    mem_bias_wrap_t *bw = priv;
+    return bw->read_l(addr - bw->bias, bw->priv);
+}
+
+static void
+mem_bias_write_b(uint32_t addr, uint8_t val, void *priv)
+{
+    mem_bias_wrap_t *bw = priv;
+    bw->write_b(addr - bw->bias, val, bw->priv);
+}
+
+static void
+mem_bias_write_w(uint32_t addr, uint16_t val, void *priv)
+{
+    mem_bias_wrap_t *bw = priv;
+    bw->write_w(addr - bw->bias, val, bw->priv);
+}
+
+static void
+mem_bias_write_l(uint32_t addr, uint32_t val, void *priv)
+{
+    mem_bias_wrap_t *bw = priv;
+    bw->write_l(addr - bw->bias, val, bw->priv);
+}
+
+static void
+mem_bias_attach_handlers(mem_bias_wrap_t *bw)
+{
+    mem_mapping_t *map = bw->map;
+
+    map->read_b      = bw->read_b ? mem_bias_read_b : NULL;
+    map->read_w      = bw->read_w ? mem_bias_read_w : NULL;
+    map->read_l      = bw->read_l ? mem_bias_read_l : NULL;
+    map->write_b     = bw->write_b ? mem_bias_write_b : NULL;
+    map->write_w     = bw->write_w ? mem_bias_write_w : NULL;
+    map->write_l     = bw->write_l ? mem_bias_write_l : NULL;
+    map->write_l_run = NULL;
+    map->priv        = bw;
+}
+
+static void
+mem_bias_remove_wrap(mem_bias_wrap_t *bw)
+{
+    mem_bias_wrap_t **p = &mem_bias_wraps;
+
+    while (*p != NULL && *p != bw)
+        p = &(*p)->next;
+    if (*p != NULL)
+        *p = bw->next;
+    free(bw);
+}
+
+/* Apply (or keep) an address bias right before the mapping's recalc.  fresh is
+   nonzero when the caller has just assigned map->priv and the handlers. */
+static void
+mem_bias_apply(mem_mapping_t *map, uint32_t req_base, int fresh)
+{
+    uint32_t         bias = mem_bar_mapping_bias;
+    mem_bias_wrap_t *bw   = mem_bias_find(map);
+
+    if (!bias || (map->size == 0) || (map->exec != NULL)) {
+        map->base = req_base;
+        if (bw != NULL) {
+            if (!fresh) {
+                map->read_b      = bw->read_b;
+                map->read_w      = bw->read_w;
+                map->read_l      = bw->read_l;
+                map->write_b     = bw->write_b;
+                map->write_w     = bw->write_w;
+                map->write_l     = bw->write_l;
+                map->write_l_run = NULL;
+                map->priv        = bw->priv;
+            }
+            mem_bias_remove_wrap(bw);
+        }
+        return;
+    }
+
+    if (bw == NULL) {
+        bw = (mem_bias_wrap_t *) calloc(1, sizeof(mem_bias_wrap_t));
+        if (bw == NULL)
+            fatal("mem_bias_apply(): out of memory\n");
+        bw->map   = map;
+        bw->next  = mem_bias_wraps;
+        mem_bias_wraps = bw;
+        fresh = 1;
+    }
+
+    if (fresh) {
+        bw->priv    = map->priv;
+        bw->read_b  = map->read_b;
+        bw->read_w  = map->read_w;
+        bw->read_l  = map->read_l;
+        bw->write_b = map->write_b;
+        bw->write_w = map->write_w;
+        bw->write_l = map->write_l;
+    }
+
+    bw->bias  = bias;
+    map->base = req_base + bias;
+    mem_bias_attach_handlers(bw);
+}
+
 void
 mem_mapping_set(mem_mapping_t *map,
                 uint32_t       base,
@@ -4700,6 +4852,8 @@ mem_mapping_set(mem_mapping_t *map,
         map->base_ignore = 0xff000000;
 
     mem_log("mem_mapping_add(): Linked list structure: %08X -> %08X -> %08X\n", map->prev, map, map->next);
+
+    mem_bias_apply(map, base, 1);
 
     /* If the mapping is disabled, there is no need to recalc anything. */
     if (size != 0x00000000)
@@ -4767,6 +4921,20 @@ mem_mapping_set_handler(mem_mapping_t *map,
                         void (*write_w)(uint32_t addr, uint16_t val, void *priv),
                         void (*write_l)(uint32_t addr, uint32_t val, void *priv))
 {
+    mem_bias_wrap_t *bw = mem_bias_find(map);
+
+    if (bw != NULL) {
+        bw->read_b  = read_b;
+        bw->read_w  = read_w;
+        bw->read_l  = read_l;
+        bw->write_b = write_b;
+        bw->write_w = write_w;
+        bw->write_l = write_l;
+        mem_bias_attach_handlers(bw);
+        mem_mapping_recalc(map->base, map->size, map->base_ignore);
+        return;
+    }
+
     map->read_b  = read_b;
     map->read_w  = read_w;
     map->read_l  = read_l;
@@ -4861,6 +5029,8 @@ mem_mapping_set_addr(mem_mapping_t *map, uint32_t base, uint32_t size)
     if (map->mask == 0x00000000)
         map->mask = 0xffffffff;
 
+    mem_bias_apply(map, base, 0);
+
     mem_mapping_recalc(map->base, map->size, map->base_ignore);
 }
 
@@ -4897,7 +5067,13 @@ mem_mapping_set_mask(mem_mapping_t *map, uint32_t mask)
 void
 mem_mapping_set_p(mem_mapping_t *map, void *priv)
 {
-    map->priv = priv;
+    mem_bias_wrap_t *bw = mem_bias_find(map);
+
+    if (bw != NULL) {
+        bw->priv  = priv;
+        map->priv = bw;
+    } else
+        map->priv = priv;
 }
 
 void
@@ -5019,8 +5195,17 @@ mem_a20_init(void)
 void
 mem_close(void)
 {
-    mem_mapping_t *map = base_mapping;
-    mem_mapping_t *next;
+    mem_mapping_t  *map  = base_mapping;
+    mem_mapping_t  *next = NULL;
+    mem_bias_wrap_t *bw  = mem_bias_wraps;
+
+    while (bw != NULL) {
+        mem_bias_wrap_t *bnext = bw->next;
+        free(bw);
+        bw = bnext;
+    }
+    mem_bias_wraps     = NULL;
+    mem_bar_mapping_bias = 0;
 
     while (map != NULL) {
         next      = map->next;

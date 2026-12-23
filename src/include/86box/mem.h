@@ -548,6 +548,11 @@ extern void            mem_debug_add(uint8_t (*read_b)(uint32_t addr, void *priv
 /* The debug_ptr for the mapping's handlers as they are now, or NULL. */
 extern mem_debug_ptr_t mem_debug_find(const mem_mapping_t *map, int write);
 
+/* Nonzero while a BAR register write callback for an address-translating bus
+   is running: mem_mapping_add() / mem_mapping_set_addr() place handler-based
+   MMIO mappings at base + mem_bar_mapping_bias and pass handlers addr - bias. */
+extern uint32_t mem_bar_mapping_bias;
+
 extern void mem_mapping_set_addr(mem_mapping_t *,
                                  uint32_t base, uint32_t size);
 extern void mem_mapping_set_base_ignore(mem_mapping_t *, uint32_t base_ignore);

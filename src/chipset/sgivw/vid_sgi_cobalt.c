@@ -260,6 +260,168 @@ cobalt_gfx_mmio_read32(uint32_t addr, void* priv)
     return cobalt_gfx_read(addr, priv);
 }
 
+/* Packet pool window at 0x80000000..0x80FFFFFF: 16 one-megabyte pages mapped
+   through TLB1 slots 0..15.  Each TLB entry holds the 4 KB frame number of the
+   backing page in its low 24 bits, so a slot's RAM base is entry << 12. */
+#define CO_GFX_PKT_WIN_BASE     0x80000000u
+#define CO_GFX_PKT_WIN_SIZE     0x01000000u
+
+/* Linear frame buffer window at 0x82000000..0x82FFFFFF: fixed 1:1 window onto
+   RAM starting at 0x02000000, as seen through setupdd's page tables. */
+#define CO_GFX_FB_WIN_BASE      0x82000000u
+#define CO_GFX_FB_WIN_SIZE      0x01000000u
+#define CO_GFX_FB_WIN_RAM_BASE  0x02000000u
+
+static uint32_t
+cobalt_gfx_pkt_win_ram(co_t *dev, uint32_t addr)
+{
+    uint32_t off = addr - CO_GFX_PKT_WIN_BASE;
+
+    return ((dev->gfx.tlb[off >> 20] & 0x00FFFFFFu) << 12) + (off & 0xFFFFFu);
+}
+
+static uint8_t
+cobalt_gfx_pkt_win_read8(uint32_t addr, void *priv)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram((co_t *) priv, addr);
+
+    if ((uint64_t) ram >= (uint64_t) mem_ram_size())
+        return 0xFF;
+    return mem_read_ram(ram, NULL);
+}
+
+static uint16_t
+cobalt_gfx_pkt_win_read16(uint32_t addr, void *priv)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram((co_t *) priv, addr);
+
+    if ((addr & 0xFFFFFu) > (0x100000u - 2))
+        return (uint16_t) (cobalt_gfx_pkt_win_read8(addr, priv) |
+                           (cobalt_gfx_pkt_win_read8(addr + 1, priv) << 8));
+    if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
+        return 0xFFFF;
+    return mem_read_ramw(ram, NULL);
+}
+
+static uint32_t
+cobalt_gfx_pkt_win_read32(uint32_t addr, void *priv)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram((co_t *) priv, addr);
+
+    if ((addr & 0xFFFFFu) > (0x100000u - 4))
+        return (uint32_t) cobalt_gfx_pkt_win_read16(addr, priv) |
+               ((uint32_t) cobalt_gfx_pkt_win_read16(addr + 2, priv) << 16);
+    if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
+        return 0xFFFFFFFFu;
+    return mem_read_raml(ram, NULL);
+}
+
+static void
+cobalt_gfx_pkt_win_write8(uint32_t addr, uint8_t val, void *priv)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram((co_t *) priv, addr);
+
+    if ((uint64_t) ram >= (uint64_t) mem_ram_size())
+        return;
+    mem_write_ram(ram, val, NULL);
+}
+
+static void
+cobalt_gfx_pkt_win_write16(uint32_t addr, uint16_t val, void *priv)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram((co_t *) priv, addr);
+
+    if ((addr & 0xFFFFFu) > (0x100000u - 2)) {
+        cobalt_gfx_pkt_win_write8(addr, (uint8_t) val, priv);
+        cobalt_gfx_pkt_win_write8(addr + 1, (uint8_t) (val >> 8), priv);
+        return;
+    }
+    if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
+        return;
+    mem_write_ramw(ram, val, NULL);
+}
+
+static void
+cobalt_gfx_pkt_win_write32(uint32_t addr, uint32_t val, void *priv)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram((co_t *) priv, addr);
+
+    if ((addr & 0xFFFFFu) > (0x100000u - 4)) {
+        cobalt_gfx_pkt_win_write16(addr, (uint16_t) val, priv);
+        cobalt_gfx_pkt_win_write16(addr + 2, (uint16_t) (val >> 16), priv);
+        return;
+    }
+    if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
+        return;
+    mem_write_raml(ram, val, NULL);
+}
+
+static uint32_t
+cobalt_gfx_fb_win_ram(uint32_t addr)
+{
+    return CO_GFX_FB_WIN_RAM_BASE + (addr - CO_GFX_FB_WIN_BASE);
+}
+
+static uint8_t
+cobalt_gfx_fb_win_read8(uint32_t addr, void *priv)
+{
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+
+    if ((uint64_t) ram >= (uint64_t) mem_ram_size())
+        return 0xFF;
+    return mem_read_ram(ram, NULL);
+}
+
+static uint16_t
+cobalt_gfx_fb_win_read16(uint32_t addr, void *priv)
+{
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+
+    if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
+        return 0xFFFF;
+    return mem_read_ramw(ram, NULL);
+}
+
+static uint32_t
+cobalt_gfx_fb_win_read32(uint32_t addr, void *priv)
+{
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+
+    if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
+        return 0xFFFFFFFFu;
+    return mem_read_raml(ram, NULL);
+}
+
+static void
+cobalt_gfx_fb_win_write8(uint32_t addr, uint8_t val, void *priv)
+{
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+
+    if ((uint64_t) ram >= (uint64_t) mem_ram_size())
+        return;
+    mem_write_ram(ram, val, NULL);
+}
+
+static void
+cobalt_gfx_fb_win_write16(uint32_t addr, uint16_t val, void *priv)
+{
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+
+    if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
+        return;
+    mem_write_ramw(ram, val, NULL);
+}
+
+static void
+cobalt_gfx_fb_win_write32(uint32_t addr, uint32_t val, void *priv)
+{
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+
+    if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
+        return;
+    mem_write_raml(ram, val, NULL);
+}
+
 static void
 cobalt_gfx_int_status_mmio_write32(uint32_t addr, uint32_t val, void* priv)
 {
@@ -335,6 +497,32 @@ cobalt_gfx_init(co_t *dev)
                     NULL,
                     NULL,
                     cobalt_gfx_int_status_mmio_write32,
+                    NULL,
+                    MEM_MAPPING_EXTERNAL,
+                    dev);
+
+    mem_mapping_add(&dev->gfx_pkt_win_mapping,
+                    CO_GFX_PKT_WIN_BASE,
+                    CO_GFX_PKT_WIN_SIZE,
+                    cobalt_gfx_pkt_win_read8,
+                    cobalt_gfx_pkt_win_read16,
+                    cobalt_gfx_pkt_win_read32,
+                    cobalt_gfx_pkt_win_write8,
+                    cobalt_gfx_pkt_win_write16,
+                    cobalt_gfx_pkt_win_write32,
+                    NULL,
+                    MEM_MAPPING_EXTERNAL,
+                    dev);
+
+    mem_mapping_add(&dev->gfx_fb_win_mapping,
+                    CO_GFX_FB_WIN_BASE,
+                    CO_GFX_FB_WIN_SIZE,
+                    cobalt_gfx_fb_win_read8,
+                    cobalt_gfx_fb_win_read16,
+                    cobalt_gfx_fb_win_read32,
+                    cobalt_gfx_fb_win_write8,
+                    cobalt_gfx_fb_win_write16,
+                    cobalt_gfx_fb_win_write32,
                     NULL,
                     MEM_MAPPING_EXTERNAL,
                     dev);

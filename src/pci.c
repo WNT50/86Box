@@ -98,6 +98,7 @@ static uint8_t     normal_pci_cards = 0;
 static uint8_t     next_normal_pci_card = 0;
 static uint8_t     pci_card_to_slot_mapping[256][PCI_CARDS_NUM];
 static uint8_t     pci_bus_number_to_index_mapping[256];
+static uint32_t    pci_bus_mem_offset[256];
 static uint8_t     pci_irqs[PCI_IRQS_NUM];
 static uint8_t     pci_irq_level[PCI_IRQS_NUM];
 static uint8_t     pci_apic_intin_route[256][PCI_CARDS_NUM][PCI_INT_PINS_NUM];
@@ -801,8 +802,15 @@ pci_reg_write(uint16_t port, uint8_t val)
 
     slot = pci_card_to_slot_mapping[pci_bus_number_to_index_mapping[pci_bus]][pci_card];
     if (slot != PCI_CARD_INVALID) {
-        if (pci_cards[slot].write)
+        if (pci_cards[slot].write) {
+            int      reg      = (pci_index | (port & 0x03)) & 0xff;
+            uint32_t old_bias = mem_bar_mapping_bias;
+
+            if ((reg >= 0x10) && (reg < 0x30))
+                mem_bar_mapping_bias = pci_bus_mem_offset[pci_cards[slot].bus];
             pci_cards[slot].write(pci_func, pci_index | (port & 0x03), pci_access_len, val, pci_cards[slot].priv);
+            mem_bar_mapping_bias = old_bias;
+        }
     }
     pci_log("PCI: [WB] Mechanism #%i, slot %02X, %s card %02X:%02X, function %02X, index %02X, length %i = %02X\n",
             (port >= 0xc000) ? 2 : 1, slot,
@@ -1237,8 +1245,14 @@ pci_config_write(uint8_t bus, uint8_t dev, uint8_t func, uint8_t reg, int len, c
 
     if ((slot == PCI_CARD_INVALID) || !pci_cards[slot].write)
         return 0;
-    for (int i = 0; i < len; i++)
+    for (int i = 0; i < len; i++) {
+        uint32_t old_bias = mem_bar_mapping_bias;
+
+        if (((reg + i) & 0xff) >= 0x10 && ((reg + i) & 0xff) < 0x30)
+            mem_bar_mapping_bias = pci_bus_mem_offset[pci_cards[slot].bus];
         pci_cards[slot].write(func, (reg + i) & 0xff, len, vals[i], pci_cards[slot].priv);
+        mem_bar_mapping_bias = old_bias;
+    }
     return 1;
 }
 
@@ -1265,6 +1279,16 @@ pci_remap_bus(uint8_t bus_index, uint8_t bus_number)
 
     if ((bus_number > 0) && (bus_number < 0xff))
         pci_bus_number_to_index_mapping[bus_number] = bus_index;
+}
+
+/* Per-bus offset between a BAR's bus-local value and where the card maps its
+   MMIO in CPU physical space; 0 on buses without address translation.  It is
+   applied automatically by mem_mapping_set_addr() / mem_mapping_add() while a
+   BAR register write callback runs. */
+void
+pci_set_bus_mem_offset(uint8_t bus, uint32_t offset)
+{
+    pci_bus_mem_offset[bus] = offset;
 }
 
 void
@@ -1648,6 +1672,7 @@ pci_slots_clear(void)
         pci_bus_number_to_index_mapping[i] = PCI_BUS_INVALID;
     } while (i++ < 0xff);
 
+    memset(pci_bus_mem_offset, 0, sizeof(pci_bus_mem_offset));
     pci_bus_number_to_index_mapping[0] = 0; /* always map bus 0 to index 0 */
 }
 
