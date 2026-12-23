@@ -415,6 +415,8 @@ arsenic_blit_frame(ars_t *dev)
     uint32_t  base;
     uint32_t  tile;
     int       tiles;
+    int       rhs;
+    int       tile_cols = 0;
     int       depth;
     int       width  = ARS_FB_WIDTH;
     int       have_width = 0;
@@ -431,9 +433,11 @@ arsenic_blit_frame(ars_t *dev)
        in bits 31..9, so masking it off gives the physical address back. */
     base = fb & 0xfffffe00;
 
-    /* FRM_SIZE_TILE: width in 512-byte tiles, depth in bits 14..13. */
+    /* FRM_SIZE_TILE: width in full 512-byte tiles (bits 12..5), a partial
+       tile in 32-byte units (bits 4..0), and the depth in bits 14..13. */
     tile   = dev->regs[VW_ARS_REG_FB_PARAMS];
     tiles  = (int) ((tile >> 5) & 0xff);
+    rhs    = (int) (tile & 0x1f);
     depth  = (int) ((tile >> 13) & 0x03);
 
     /* 0 = 8 bpp through the colour map, 1 = 16 bpp, 2 = 32 bpp. */
@@ -442,63 +446,79 @@ arsenic_blit_frame(ars_t *dev)
     /* The WID table says how the pixels are packed. */
     dev->fb_cmode = (int) ((dev->regs[VW_ARS_REG_MODE_REGS_START] >> 2) & 0x07);
 
-    /* FRM_SIZE_TILE carries the line pitch as whole 512-byte tiles in bits
-       12..5 plus the leftover in bits 4..0.  The display walks the line
-       rounded up to whole tiles, which is what the 640/800/1280-byte
-       modes rely on (1024/1024/1536).  The boot video is the exception: it
-       leaves the leftover at zero and asks for two tiles while drawing
-       640-byte lines. */
+    /* Linear scanout uses a padded line pitch from FRM_SIZE_TILE. */
     dev->fb_stride = tiles * 512;
 
-    /* In linear mode the active width comes from the video timing; it only
-       replaces the tile count when the guest left the leftover field at
-       zero and drew fewer bytes than the tile count implies (the boot video
-       draws 640-byte lines into a two-tile pitch). */
     if ((fb & 0x00000002) != 0) {
+        /* In linear mode the active width comes from the video timing; it only
+           replaces the tile count when the guest left the leftover field at
+           zero and drew fewer bytes than the tile count implies (the boot video
+           draws 640-byte lines into a two-tile pitch). */
         uint32_t hb = dev->regs[VW_ARS_REG_RETRACE_HBLANK];
         int      hd = ((int) ((hb >> 12) & 0x0fff) + 7) & ~7;
         int      hbytes = hd * dev->fb_bpp;
 
         if ((hd >= 320) && (hd <= 2048) && (hbytes > 0) && (hbytes <= 4096)) {
             dev->fb_stride = (hbytes + 511) & ~511;
-            if (((tile & 0x1f) == 0) && (hbytes < (tiles * 512)))
+            if ((rhs == 0) && (hbytes < (tiles * 512)))
                 dev->fb_stride = hbytes;
 
             /* The pitch is padded to whole tiles; the visible width is not. */
             width      = hd;
             have_width = 1;
         }
-    }
-    /* 0x10010 carries the active display size as width << 12 | height.  It is
-       the only register the driver programs with the real mode width, so
-       prefer it over the timing registers when it agrees with the tile
-       rounding (those may still hold the previous mode). */
-    {
-        uint32_t size  = dev->regs[VW_ARS_REG_RETRACE_VBLANK];
-        int      sw    = (int) ((size >> 12) & 0x0fff);
-        int      sh    = (int) (size & 0x0fff);
-        int      sbytes;
 
-        int      fbh   = (int) ((dev->regs[VW_ARS_REG_FB_HEIGHT] >> 16) & 0xffff);
+        /* 0x10010 (VBLANK_ON/OFF) is kept for the existing linear fallback. */
+        {
+            uint32_t size = dev->regs[VW_ARS_REG_RETRACE_VBLANK];
+            int      sw   = (int) ((size >> 12) & 0x0fff);
+            int      sh   = (int) (size & 0x0fff);
+            int      sbytes;
+            int      fbh = (int) ((dev->regs[VW_ARS_REG_FB_HEIGHT] >> 16) & 0xffff);
 
-        /* The firmware leaves 0x80300320 here for its 1024x768 mode, which
-           decodes as 768x800, so the field only counts when the height also
-           matches FB_HEIGHT; otherwise the timing register is stale. */
-        if ((sw >= 320) && (sw <= 2048) && (sh >= 200) && (sh <= 1200) &&
-            ((fbh == 0) || (fbh == sh))) {
-            sbytes = sw * dev->fb_bpp;
-            if ((sbytes > 0) && (sbytes <= dev->fb_stride) &&
-                ((dev->fb_stride - sbytes) < 512)) {
-                size_h = sh;
-                if (!have_width) {
-                    width      = sw;
-                    have_width = 1;
+            if ((sw >= 320) && (sw <= 2048) && (sh >= 200) && (sh <= 1200) &&
+                ((fbh == 0) || (fbh == sh))) {
+                sbytes = sw * dev->fb_bpp;
+                if ((sbytes > 0) && (sbytes <= dev->fb_stride) &&
+                    ((dev->fb_stride - sbytes) < 512)) {
+                    size_h = sh;
+                    if (!have_width) {
+                        width      = sw;
+                        have_width = 1;
+                    }
                 }
             }
         }
+
+        if (dev->fb_stride <= 0)
+            dev->fb_stride = ARS_FB_WIDTH * dev->fb_bpp;
+    } else {
+        /* Tiled scanout: FRM_SIZE_TILE holds the number of complete 512-byte
+           tiles per line in bits 12..5 and the remaining 32-byte units in bits
+           4..0 (SGCOMP's floor(width / 512) and (width % 512) / 32).  Each tile
+           table column is one such tile, so a non-empty remainder adds one
+           partial tile column. */
+        int line_bytes = (tiles * 512) + (rhs * 32);
+        int line_px    = line_bytes / dev->fb_bpp;
+
+        tile_cols = tiles + ((rhs != 0) ? 1 : 0);
+
+        /* The active pixel width is HCMAP's upper field (VTP horizontal
+           active width).  Use it when it fits inside the line's tile bytes;
+           otherwise fall back to the width encoded by FRM_SIZE_TILE. */
+        {
+            int active_w = (int) ((dev->regs[VW_ARS_REG_RETRACE_HCOLOR_MAP] >> 12) & 0x0fff);
+
+            if ((active_w >= 320) && (active_w <= 2048) &&
+                (line_px > 0) && (active_w <= line_px)) {
+                width      = active_w;
+                have_width = 1;
+            } else if ((line_px > 0) && (line_px <= 2048)) {
+                width      = line_px;
+                have_width = 1;
+            }
+        }
     }
-    if (dev->fb_stride <= 0)
-        dev->fb_stride = ARS_FB_WIDTH * dev->fb_bpp;
 
     if (!have_width) {
         width = dev->fb_stride / dev->fb_bpp;
@@ -521,32 +541,94 @@ arsenic_blit_frame(ars_t *dev)
 
     /* FRM_CONTROL bit 1 selects linear scanout.  With it clear the frame
        buffer address is a table of 16-bit entries holding the top 16 bits
-       of 64 KB tile addresses.  For the Windows NT 4.0 setup 1024x768 mode
-       the driver reports a 0x2000-byte (8192) row pitch and draws 1024-byte
-       rows at that stride starting at the first tile's physical address;
-       reading those rows at FRM_SIZE_TILE's 1024-byte pitch instead splits
-       them across the wrong lines. */
-    if (((fb & 0x00000002) == 0) && (dev->fb_bpp == 1) && (tiles > 0)) {
-        uint32_t taddr = 0;
-        int      i;
+       of 64 KB tile addresses, each a 512-byte by 128-line tile. */
+    if (((fb & 0x00000002) == 0) && (dev->fb_bpp == 1) && ((tiles > 0) || (rhs > 0))) {
+        if (rhs == 0) {
+            /* The 8 bpp set-up mode leaves the remainder empty and has
+               SETUPDD draw 1024-byte rows at a 0x2000-byte stride from the
+               first tile's physical address; keep scanning that layout. */
+            uint32_t taddr = 0;
+            int      i;
 
-        for (i = 0; (i < 4096) && (taddr == 0); i++)
-            taddr = (uint32_t) mem_readw_phys(base + (uint32_t) i * 2) << 16;
+            for (i = 0; (i < 4096) && (taddr == 0); i++)
+                taddr = (uint32_t) mem_readw_phys(base + (uint32_t) i * 2) << 16;
 
-        if (taddr != 0) {
-            uint32_t pitch = 0x2000;
+            if (taddr != 0) {
+                uint32_t pitch = 0x2000;
+                int      y;
+
+                for (y = 0; y < height; y++) {
+                    const uint8_t *src = mem_phys_ptr(taddr + (uint32_t) y * pitch, (uint32_t) width);
+                    int             c;
+
+                    if (src == NULL)
+                        continue;
+
+                    for (c = 0; c < width; c++)
+                        dev->monitor->target_buffer->line[y][c] = arsenic_index_pixel(dev, src[c]);
+                }
+            }
+        } else {
+            /* Standard tile layout: each 64 KB tile holds 128 lines of 512
+               bytes, and the table lists the tiles of each 128-line band. */
+            int      cols  = tile_cols;
+            int      bands = (height + 127) >> 7;
+            uint32_t tbase[64];
+            int      n = bands * cols;
             int      y;
 
+            if (n > (int) (sizeof(tbase) / sizeof(tbase[0])))
+                n = (int) (sizeof(tbase) / sizeof(tbase[0]));
+
+            for (y = 0; y < n; y++)
+                tbase[y] = (uint32_t) mem_readw_phys(base + (uint32_t) y * 2) << 16;
+
             for (y = 0; y < height; y++) {
-                const uint8_t *src = mem_phys_ptr(taddr + (uint32_t) y * pitch, (uint32_t) width);
-                int             c;
+                int band = y >> 7;
+                int row  = y & 127;
+                int c;
 
-                if (src == NULL)
-                    continue;
+                for (c = 0; (c < cols) && ((c * 512) < width); c++) {
+                    int      idx = band * cols + c;
+                    int      x0  = c * 512;
+                    int      len = width - x0;
+                    uint32_t addr;
+                    const uint8_t *src;
 
-                for (c = 0; c < width; c++)
-                    dev->monitor->target_buffer->line[y][c] = arsenic_index_pixel(dev, src[c]);
+                    if (idx >= n)
+                        break;
+                    if (len > 512)
+                        len = 512;
+                    if (tbase[idx] == 0)
+                        continue;
+
+                    addr = tbase[idx] + (uint32_t) row * 512;
+                    src  = mem_phys_ptr(addr, (uint32_t) len);
+                    if (src != NULL) {
+                        int i;
+
+                        for (i = 0; i < len; i++)
+                            dev->monitor->target_buffer->line[y][x0 + i] =
+                                arsenic_index_pixel(dev, src[i]);
+                    } else {
+                        int i;
+
+                        for (i = 0; i < len; i++)
+                            dev->monitor->target_buffer->line[y][x0 + i] =
+                                arsenic_index_pixel(dev, mem_readb_phys(addr + (uint32_t) i));
+                    }
+                }
             }
+        }
+
+        if ((dev->monitor->mon_xsize != width) ||
+            (dev->monitor->mon_ysize != height) ||
+            video_force_resize_get_monitor(dev->monitor)) {
+            dev->monitor->mon_xsize = width;
+            dev->monitor->mon_ysize = height;
+
+            set_screen_size_monitor(width, height, dev->monitor);
+            video_force_resize_set_monitor(0, dev->monitor);
         }
 
         video_blit_memtoscreen_monitor(0, 0, width, height, dev->monitor);
