@@ -113,13 +113,14 @@ cobalt_gfx_slot_write32(co_t *dev, uint32_t slot, uint32_t val)
         mem_writel_phys(ram, val);
 }
 
-static void
-cobalt_gfx_set_shadows(co_t *dev, uint32_t slot)
+static uint32_t
+cobalt_gfx_slot_word(co_t *dev, uint32_t slot, uint32_t byte_off)
 {
-    uint32_t off20 = (slot << 5) & 0xFFFFFu;
+    uint32_t ram = cobalt_gfx_pkt_win_ram(dev, 0x80000000u + (slot << 5) + byte_off);
 
-    dev->gfx.shadow[0] = 0x800u | (off20 >> 12);
-    dev->gfx.shadow[2] = (slot << 12) | (off20 & 0xFFFu);
+    if (ram + 4 > (uint32_t) mem_ram_size())
+        return 0;
+    return mem_readl_phys(ram);
 }
 
 static void
@@ -127,6 +128,7 @@ cobalt_gfx_complete(void *priv)
 {
     co_t *dev = priv;
     uint32_t slot = dev->gfx.pkt_page;
+    uint32_t last_user = 0;
     int count = 0;
 
     while (count < 512) {
@@ -137,8 +139,15 @@ cobalt_gfx_complete(void *priv)
             break;
 
         next = desc >> 12;
+        /* User GRM packet descriptors carry a shadow copy of the pending word
+           at +8; context-chain link nodes do not.  Only user packet progress
+           updates the engine progress shadow (0x185C8). */
+        if (cobalt_gfx_slot_word(dev, slot, 8) == (desc | 1u))
+            last_user = slot;
+
         /* Clear the pending bit in the in-memory descriptor; SGCOMP spins on it. */
         cobalt_gfx_slot_write32(dev, slot, desc & ~1u);
+        count++;
 
         cobalt_gfx_log("CO: GFX chain slot=%05X desc=%08X next=%05X\n",
                        slot, desc, next);
@@ -147,12 +156,10 @@ cobalt_gfx_complete(void *priv)
             break;
 
         slot = next;
-        count++;
     }
 
     if (count >= 512 && (cobalt_gfx_slot_read32(dev, slot) & 1)) {
         dev->gfx.pkt_page = slot;
-        cobalt_gfx_set_shadows(dev, slot);
         timer_set_delay_u64(&dev->gfx.complete_timer, TIMER_USEC * 20);
         return;
     }
@@ -164,7 +171,11 @@ cobalt_gfx_complete(void *priv)
     if (!count)
         return;
 
-    cobalt_gfx_set_shadows(dev, slot);
+    /* When user work ran, point 0x185C8 at the last user descriptor so the DPC
+       records its sequence word (+0xC) and resets the idle counter; otherwise
+       leave 0x185C8 at zero so the DPC counts an idle completion. */
+    dev->gfx.shadow[0] = 0;
+    dev->gfx.shadow[2] = last_user ? (last_user << 12) : 0;
     dev->gfx.ctrl[CO_GFX_REG_EVENT] |= 0x20000000;
 
     ioapic_intin_irq(VW_CO_APIC_RE, 1, 1);
@@ -180,7 +191,6 @@ cobalt_gfx_start(co_t *dev, uint32_t page)
 
     dev->gfx.busy = 1;
     dev->gfx.pkt_page = page & 0x7FFFF;
-    cobalt_gfx_set_shadows(dev, dev->gfx.pkt_page);
     dev->gfx.ctrl[CO_GFX_REG_EVENT] &= ~CO_GFX_EVENT_IRQ_BITS;
 
     cobalt_gfx_log("CO: GFX start: page=%05X ctrl=%08X\n",
