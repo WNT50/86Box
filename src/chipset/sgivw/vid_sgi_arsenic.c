@@ -337,10 +337,8 @@ arsenic_index_pixel(ars_t *dev, uint8_t idx)
 {
     uint32_t v = dev->regs[VW_ARS_REG_COLOR_MAP_START + idx];
 
-    /* The tile path wants the bytes swapped: read straight through, the
-       setup program's teal background comes out red, and swapping red and
-       blue gives the colour it draws. */
-    return 0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
+    /* Colour map entries use the same 0xRRGGBB00 packing as 32 bpp pixels. */
+    return 0xff000000 | (v >> 8);
 }
 
 static void
@@ -522,37 +520,31 @@ arsenic_blit_frame(ars_t *dev)
         height = dev->monitor->target_buffer->h;
 
     /* FRM_CONTROL bit 1 selects linear scanout.  With it clear the frame
-       buffer starts with a table of 16-bit entries, each holding the top 16
-       bits of a 64 KB tile address.  The Windows NT 4.0 setup program uses
-       this form for its 1024x768 mode: it draws ordinary 1024-byte lines
-       and lists the tiles from top to bottom, so entry i holds screen lines
-       [i * rows, i * rows + rows) with rows = 64 KB / line pitch (a dump of
-       the frame buffer matched entry i, byte offset o, to line i * 64 +
-       o / 1024 for every sample taken).  Reading a tile as 128 lines of
-       512 bytes splits every line in two.  The table is not linear frame
-       buffer data either, so scanning from its address would show the
-       table and then whatever guest data follows it. */
+       buffer address is a table of 16-bit entries holding the top 16 bits
+       of 64 KB tile addresses.  For the Windows NT 4.0 setup 1024x768 mode
+       the driver reports a 0x2000-byte (8192) row pitch and draws 1024-byte
+       rows at that stride starting at the first tile's physical address;
+       reading those rows at FRM_SIZE_TILE's 1024-byte pitch instead splits
+       them across the wrong lines. */
     if (((fb & 0x00000002) == 0) && (dev->fb_bpp == 1) && (tiles > 0)) {
-        int rows = 65536 / dev->fb_stride;
-        int y    = 0;
-        int i;
+        uint32_t taddr = 0;
+        int      i;
 
-        for (i = 0; (i < 4096) && (y < height); i++) {
-            uint32_t taddr = (uint32_t) mem_readw_phys(base + (uint32_t) i * 2) << 16;
-            int      r;
+        for (i = 0; (i < 4096) && (taddr == 0); i++)
+            taddr = (uint32_t) mem_readw_phys(base + (uint32_t) i * 2) << 16;
 
-            if (taddr == 0)
-                continue;
+        if (taddr != 0) {
+            uint32_t pitch = 0x2000;
+            int      y;
 
-            for (r = 0; (r < rows) && (y < height); r++, y++) {
-                const uint8_t *src = mem_phys_ptr(taddr + (uint32_t) r * (uint32_t) dev->fb_stride,
-                                                  (uint32_t) dev->fb_stride);
+            for (y = 0; y < height; y++) {
+                const uint8_t *src = mem_phys_ptr(taddr + (uint32_t) y * pitch, (uint32_t) width);
                 int             c;
 
                 if (src == NULL)
                     continue;
 
-                for (c = 0; (c < dev->fb_stride) && (c < width); c++)
+                for (c = 0; c < width; c++)
                     dev->monitor->target_buffer->line[y][c] = arsenic_index_pixel(dev, src[c]);
             }
         }
