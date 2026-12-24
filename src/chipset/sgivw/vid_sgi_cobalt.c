@@ -284,11 +284,11 @@ cobalt_gfx_exec_user(co_t *dev, uint32_t slot, uint32_t desc)
             case 0x9845B020u:
             case 0x18002020u:
             case 0x04640020u: np = 1u; break;
-            case 0x91CA1020u: np = 1u; break;
+            case 0x91CA1020u:
+            case 0x92CA9020u: np = 1u; break;
             case 0x924A5040u:
             case 0x91EA2040u:
             case 0x04230040u:
-            case 0x92CA9020u:
             case 0x04A42040u:
             case 0x84E44040u: np = 2u; break;
             case 0x93CC0080u: np = 4u; break;
