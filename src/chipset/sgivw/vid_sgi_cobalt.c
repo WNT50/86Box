@@ -709,31 +709,18 @@ cobalt_gfx_pkt_win_write32(uint32_t addr, uint32_t val, void *priv)
     mem_writel_phys(ram, val);
 }
 
-/* Translate the 0x82000000 aperture offset from GRM virtual row layout
-   (0x2000-byte virtual row pitch) into GRM's 512x128 physical tiles. */
 static uint32_t
-cobalt_gfx_fb_win_ram(co_t *dev, uint32_t addr)
+cobalt_gfx_fb_win_ram(uint32_t addr)
 {
-    uint32_t off = addr - CO_GFX_FB_WIN_BASE;
-    uint32_t y_row = off >> 13;
-    uint32_t x_col = off & 0x1FFFu;
-    uint32_t tlb_idx = (y_row >> 7) * 16u + (x_col >> 9);
-    uint32_t pfn;
-
-    if (tlb_idx >= 4096u)
-        return 0;
-    pfn = dev->gfx.grm_tlb[tlb_idx] & 0xFFFFFFu;
-    if (!pfn)
-        return 0;
-    return (pfn << 12) + (y_row & 127u) * 512u + (x_col & 511u);
+    return CO_GFX_FB_WIN_RAM_BASE + (addr - CO_GFX_FB_WIN_BASE);
 }
 
 static uint8_t
 cobalt_gfx_fb_win_read8(uint32_t addr, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram((co_t *) priv, addr);
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
 
-    if (!ram || (uint64_t) ram >= (uint64_t) mem_ram_size())
+    if ((uint64_t) ram >= (uint64_t) mem_ram_size())
         return 0xFF;
     return mem_readb_phys(ram);
 }
@@ -741,12 +728,9 @@ cobalt_gfx_fb_win_read8(uint32_t addr, void *priv)
 static uint16_t
 cobalt_gfx_fb_win_read16(uint32_t addr, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram((co_t *) priv, addr);
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
 
-    if ((addr & 0x1FFu) > (0x200u - 2))
-        return (uint16_t) (cobalt_gfx_fb_win_read8(addr, priv) |
-                           ((uint16_t) cobalt_gfx_fb_win_read8(addr + 1, priv) << 8));
-    if (!ram || (uint64_t) ram + 2 > (uint64_t) mem_ram_size())
+    if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
         return 0xFFFF;
     return mem_readw_phys(ram);
 }
@@ -754,12 +738,9 @@ cobalt_gfx_fb_win_read16(uint32_t addr, void *priv)
 static uint32_t
 cobalt_gfx_fb_win_read32(uint32_t addr, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram((co_t *) priv, addr);
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
 
-    if ((addr & 0x1FFu) > (0x200u - 4))
-        return (uint32_t) cobalt_gfx_fb_win_read16(addr, priv) |
-               ((uint32_t) cobalt_gfx_fb_win_read16(addr + 2, priv) << 16);
-    if (!ram || (uint64_t) ram + 4 > (uint64_t) mem_ram_size())
+    if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
         return 0xFFFFFFFFu;
     return mem_readl_phys(ram);
 }
@@ -767,9 +748,9 @@ cobalt_gfx_fb_win_read32(uint32_t addr, void *priv)
 static void
 cobalt_gfx_fb_win_write8(uint32_t addr, uint8_t val, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram((co_t *) priv, addr);
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
 
-    if (!ram || (uint64_t) ram >= (uint64_t) mem_ram_size())
+    if ((uint64_t) ram >= (uint64_t) mem_ram_size())
         return;
     mem_writeb_phys(ram, val);
 }
@@ -777,14 +758,9 @@ cobalt_gfx_fb_win_write8(uint32_t addr, uint8_t val, void *priv)
 static void
 cobalt_gfx_fb_win_write16(uint32_t addr, uint16_t val, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram((co_t *) priv, addr);
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
 
-    if ((addr & 0x1FFu) > (0x200u - 2)) {
-        cobalt_gfx_fb_win_write8(addr, (uint8_t) val, priv);
-        cobalt_gfx_fb_win_write8(addr + 1, (uint8_t) (val >> 8), priv);
-        return;
-    }
-    if (!ram || (uint64_t) ram + 2 > (uint64_t) mem_ram_size())
+    if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
         return;
     mem_writew_phys(ram, val);
 }
@@ -792,14 +768,9 @@ cobalt_gfx_fb_win_write16(uint32_t addr, uint16_t val, void *priv)
 static void
 cobalt_gfx_fb_win_write32(uint32_t addr, uint32_t val, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram((co_t *) priv, addr);
+    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
 
-    if ((addr & 0x1FFu) > (0x200u - 4)) {
-        cobalt_gfx_fb_win_write16(addr, (uint16_t) val, priv);
-        cobalt_gfx_fb_win_write16(addr + 2, (uint16_t) (val >> 16), priv);
-        return;
-    }
-    if (!ram || (uint64_t) ram + 4 > (uint64_t) mem_ram_size())
+    if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
         return;
     mem_writel_phys(ram, val);
 }
