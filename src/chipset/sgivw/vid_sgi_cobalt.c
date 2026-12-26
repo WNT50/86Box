@@ -251,9 +251,159 @@ cobalt_gfx_track_pages(co_t *dev, uint32_t slot, uint32_t desc)
     }
 }
 
+/* Return the 64 KB tile geometry (pb, wcols) of a GRM surface tag.  Only
+   code=2 (64 KB page) surfaces are handled by the 2D software paths. */
+static int
+cobalt_gfx_surf_geom(co_t *dev, uint32_t tag, uint32_t *pb, uint32_t *wcols)
+{
+    uint32_t descid = (tag >> 19) & 0x3Fu;
+    uint32_t dw;
+
+    if (!descid)
+        descid = 2u;
+    dw = dev->gfx.grm_desc[descid];
+    if (dw && ((dw >> 10) & 7u) == 2u) {
+        *pb = dw >> 21;
+        *wcols = (dw >> 14) & 0x7Fu;
+        if (!*wcols || *wcols > 32u)
+            return 0;
+        return 1;
+    }
+    if (descid == 2u) {
+        *pb = dw ? (dw >> 21) : 16u;
+        *wcols = dw ? ((dw >> 14) & 0x7Fu) : 2u;
+        if (!*wcols || *wcols > 32u)
+            *wcols = 2u;
+        return 1;
+    }
+    return 0;
+}
+
+static int
+cobalt_gfx_surf_read(co_t *dev, uint32_t pb, uint32_t wcols, int x, int y, uint8_t *out)
+{
+    uint32_t tlb_idx, pfn, pa;
+
+    if (x < 0 || y < 0 || x >= (int) (wcols * 512u) || y >= 2048)
+        return 0;
+    tlb_idx = pb + (uint32_t) (y >> 7) * wcols + (uint32_t) (x >> 9);
+    if (tlb_idx >= 4096u)
+        return 0;
+    pfn = dev->gfx.grm_tlb[tlb_idx] & 0xFFFFFFu;
+    if (!pfn)
+        return 0;
+    pa = (pfn << 12) + (uint32_t) (y & 127) * 512u + (uint32_t) (x & 511);
+    if ((uint64_t) pa >= (uint64_t) mem_ram_size())
+        return 0;
+    *out = mem_readb_phys(pa);
+    return 1;
+}
+
+static void
+cobalt_gfx_surf_write(co_t *dev, uint32_t pb, uint32_t wcols, int x, int y, uint8_t col)
+{
+    if (x < 0 || y < 0 || x >= (int) (wcols * 512u) || y >= 2048)
+        return;
+    cobalt_gfx_tiled_pixel(dev, pb, wcols, (uint32_t) x, (uint32_t) y, col);
+}
+
+static int
+cobalt_gfx_f2i(uint32_t u)
+{
+    float f = cobalt_gfx_as_float(u);
+    return (int) (f >= 0.0f ? f + 0.5f : f - 0.5f);
+}
+
+/* Emit a 4-vertex 0x18A33068 textured/blit quad.  In SGCODD's coordinate
+   model the first pair is the destination (dstX,dstY) and the second pair is
+   the source (srcX,srcY), both on GRM surfaces (commonly the shared heap
+   surface descriptor 2). */
+/* Execute a 4-vertex 0x18A33068 glyph-cache text quad (SGCODD mode
+   0x66000000 via 0x91EA2040).  Plain 0x62000000 copies are left unhandled
+   for now: their source texture binding is not fully decoded and blindly
+   copying them from the shared heap overwrites visible windows. */
+static void
+cobalt_gfx_exec_quad68(co_t *dev)
+{
+    uint32_t pb_d, wc_d, pb_s, wc_s;
+    int dx0, dy0, dx1, dy2, sx0, sy0, w, h, xx, yy;
+    int ox = (int) (dev->gfx.grm_origin & 0xFFFFu);
+    int oy = (int) ((dev->gfx.grm_origin >> 16) & 0xFFFFu);
+    uint8_t col;
+
+    if (dev->gfx.grm_src_mode != 0x66000000u)
+        return;
+
+    dx0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][0]) + ox;
+    dy0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][1]) + oy;
+    dx1 = cobalt_gfx_f2i(dev->gfx.grm_qu[1][0]) + ox;
+    dy2 = cobalt_gfx_f2i(dev->gfx.grm_qu[2][1]) + oy;
+    sx0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][2]);
+    sy0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][3]);
+
+    w = dx1 - dx0;
+    h = dy2 - dy0;
+    if (w <= 0 || h <= 0 || w > 256 || h > 256)
+        return;
+
+    if (!cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_dst, &pb_d, &wc_d))
+        return;
+    if (!cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_src, &pb_s, &wc_s)) {
+        pb_s = pb_d;
+        wc_s = wc_d;
+    }
+
+    /* Cache pixels are non-zero on glyph strokes and zero on background;
+       draw strokes in color 1's index field (bits 15:8). */
+    col = (uint8_t) ((dev->gfx.grm_color1 >> 8) & 0xFFu);
+    for (yy = 0; yy < h; yy++)
+        for (xx = 0; xx < w; xx++) {
+            uint8_t v = 0;
+            if (cobalt_gfx_surf_read(dev, pb_s, wc_s, sx0 + xx, sy0 + yy, &v) && v)
+                cobalt_gfx_surf_write(dev, pb_d, wc_d, dx0 + xx, dy0 + yy, col);
+        }
+}
+
+static void
+cobalt_gfx_exec_seg60(co_t *dev)
+{
+    uint32_t pb_d, wc_d, w, i;
+    int ox = (int) (dev->gfx.grm_origin & 0xFFFFu);
+    int oy = (int) ((dev->gfx.grm_origin >> 16) & 0xFFFFu);
+    int x0 = (int) (dev->gfx.grm_vx[0] >= 0.0f ? dev->gfx.grm_vx[0] + 0.5f : dev->gfx.grm_vx[0] - 0.5f) + ox;
+    int y0 = (int) (dev->gfx.grm_vy[0] >= 0.0f ? dev->gfx.grm_vy[0] + 0.5f : dev->gfx.grm_vy[0] - 0.5f) + oy;
+    int x1 = (int) (dev->gfx.grm_vx[1] >= 0.0f ? dev->gfx.grm_vx[1] + 0.5f : dev->gfx.grm_vx[1] - 0.5f) + ox;
+    int y1 = (int) (dev->gfx.grm_vy[1] >= 0.0f ? dev->gfx.grm_vy[1] + 0.5f : dev->gfx.grm_vy[1] - 0.5f) + oy;
+    int xa, xb;
+
+    if (y0 != y1 || !cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_dst, &pb_d, &wc_d))
+        return;
+    xa = (x0 < x1) ? x0 : x1;
+    xb = (x0 < x1) ? x1 : x0;
+    w = (uint32_t) (xb - xa);
+    if (!w || w > 1024u)
+        return;
+
+    /* SGCODD uses mode 0x2000 as transparent 1bpp text (bit=1 in color1,
+       bit=0 left untouched), and other 0xA000-style modes write both bits
+       with color0 on mask=1 and color1 on mask=0. */
+    if (dev->gfx.grm_mode == 0x2000u) {
+        for (i = 0; i < w; i++)
+            if ((dev->gfx.grm_mask >> i) & 1u)
+                cobalt_gfx_surf_write(dev, pb_d, wc_d, xa + (int) i, y0, (uint8_t) (dev->gfx.grm_color1 & 0xFFu));
+    } else {
+        for (i = 0; i < w; i++) {
+            uint8_t col = ((dev->gfx.grm_mask >> i) & 1u) ?
+                          (uint8_t) (dev->gfx.grm_color0 & 0xFFu) : (uint8_t) (dev->gfx.grm_color1 & 0xFFu);
+            cobalt_gfx_surf_write(dev, pb_d, wc_d, xa + (int) i, y0, col);
+        }
+    }
+}
+
 /* Sequential 2D GRM interpreter for freshly dispatched user packets.  Only
    recognized opcodes from an explicit table are decoded; on any unknown word
-   the packet is left unparsed rather than risking misaligned fake commands. */
+   the packet is left unparsed rather than risking misaligned fake commands.
+   Surface, color, mask and origin state persists across packets. */
 static void
 cobalt_gfx_exec_user(co_t *dev, uint32_t slot, uint32_t desc)
 {
@@ -296,7 +446,10 @@ cobalt_gfx_exec_user(co_t *dev, uint32_t slot, uint32_t desc)
             case 0x99CE00A0u: np = 5u; break;
             case 0x18E84020u: np = 1u; break;
             case 0x04841020u: np = 1u; break;
-            case 0x98250160u: np = 11u; break;
+            /* 0x98250160 spans 12 parameter dwords (type word, up to 10 clip
+               slots with count+skip=10, and a zero terminator), followed by
+               0x9845B020.  Unused clip slots hold stale buffer data. */
+            case 0x98250160u: np = 12u; break;
             case 0x18A33060u: np = 2u; break;
             case 0x18A33068u: np = 4u; break;
             default: break;
@@ -310,8 +463,9 @@ cobalt_gfx_exec_user(co_t *dev, uint32_t slot, uint32_t desc)
 
             for (lane = 0; lane < 5u; lane++)
                 p[lane] = cobalt_gfx_payload_word(dev, slot, i + 1u + lane);
-            dev->gfx.g2d_in_quad = 0;
-            dev->gfx.g2d_nverts = 0;
+            dev->gfx.grm_solid_active = 0;
+            dev->gfx.grm_nverts = 0;
+            dev->gfx.grm_nqverts = 0;
 
             dw = (p[0] < 64u) ? dev->gfx.grm_desc[p[0]] : 0;
             if (dw) {
@@ -334,39 +488,68 @@ cobalt_gfx_exec_user(co_t *dev, uint32_t slot, uint32_t desc)
                     }
                 }
             }
+        } else if (w == 0x91AA0020u) {
+            dev->gfx.grm_tag_dst = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x93CC0080u) {
+            dev->gfx.grm_tag_src = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x80003020u) {
+            dev->gfx.grm_mode = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x91EA2040u) {
+            dev->gfx.grm_src_mode = cobalt_gfx_payload_word(dev, slot, i + 1u);
         } else if (w == 0x91CA1020u) {
-            dev->gfx.g2d_fg = cobalt_gfx_payload_word(dev, slot, i + 1u) & 0xFFu;
-            dev->gfx.g2d_in_quad = 0;
-            dev->gfx.g2d_nverts = 0;
+            dev->gfx.grm_color0 = cobalt_gfx_payload_word(dev, slot, i + 1u) & 0xFFu;
+            dev->gfx.grm_solid_active = 0;
+            dev->gfx.grm_nverts = 0;
         } else if (w == 0x18E84020u) {
-            dev->gfx.g2d_solid = cobalt_gfx_payload_word(dev, slot, i + 1u) & 0xFFu;
-            dev->gfx.g2d_in_quad = 1;
-            dev->gfx.g2d_nverts = 0;
+            dev->gfx.grm_color1 = cobalt_gfx_payload_word(dev, slot, i + 1u);
+            dev->gfx.grm_solid_active = 1;
+            dev->gfx.grm_nverts = 0;
         } else if (w == 0x18002020u) {
-            dev->gfx.g2d_nverts = 0;
+            dev->gfx.grm_draw_cmd = cobalt_gfx_payload_word(dev, slot, i + 1u);
+            dev->gfx.grm_nverts = 0;
+            dev->gfx.grm_nqverts = 0;
         } else if (w == 0x04841020u) {
-            dev->gfx.g2d_in_quad = 0;
-            dev->gfx.g2d_nverts = 0;
-        } else if (w == 0x18A33060u || w == 0x18A33068u) {
-            if (w == 0x18A33060u) {
-                if (dev->gfx.g2d_in_quad && dev->gfx.g2d_nverts < 4u) {
-                    float fx = cobalt_gfx_as_float(cobalt_gfx_payload_word(dev, slot, i + 1u));
-                    float fy = cobalt_gfx_as_float(cobalt_gfx_payload_word(dev, slot, i + 2u));
-                    dev->gfx.g2d_vx[dev->gfx.g2d_nverts] = fx;
-                    dev->gfx.g2d_vy[dev->gfx.g2d_nverts] = fy;
-                    dev->gfx.g2d_nverts++;
-                    if (dev->gfx.g2d_nverts == 4u) {
-                        cobalt_gfx_fill_quad(dev, dev->gfx.g2d_vx, dev->gfx.g2d_vy, (uint8_t) dev->gfx.g2d_solid);
-                        dev->gfx.g2d_nverts = 0;
+            dev->gfx.grm_mask = cobalt_gfx_payload_word(dev, slot, i + 1u);
+            dev->gfx.grm_solid_active = 0;
+            dev->gfx.grm_nverts = 0;
+        } else if (w == 0x04640020u) {
+            dev->gfx.grm_mask_ctl = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x9845B020u) {
+            dev->gfx.grm_origin = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x18A33060u) {
+            if (dev->gfx.grm_draw_cmd == 0x20008000u) {
+                if (dev->gfx.grm_nverts < 4u) {
+                    dev->gfx.grm_vx[dev->gfx.grm_nverts] = cobalt_gfx_as_float(cobalt_gfx_payload_word(dev, slot, i + 1u));
+                    dev->gfx.grm_vy[dev->gfx.grm_nverts] = cobalt_gfx_as_float(cobalt_gfx_payload_word(dev, slot, i + 2u));
+                    dev->gfx.grm_nverts++;
+                }
+                if (dev->gfx.grm_nverts == 2u) {
+                    cobalt_gfx_exec_seg60(dev);
+                    dev->gfx.grm_nverts = 0;
+                }
+            } else if (dev->gfx.grm_solid_active) {
+                if (dev->gfx.grm_nverts < 4u) {
+                    dev->gfx.grm_vx[dev->gfx.grm_nverts] = cobalt_gfx_as_float(cobalt_gfx_payload_word(dev, slot, i + 1u));
+                    dev->gfx.grm_vy[dev->gfx.grm_nverts] = cobalt_gfx_as_float(cobalt_gfx_payload_word(dev, slot, i + 2u));
+                    dev->gfx.grm_nverts++;
+                    if (dev->gfx.grm_nverts == 4u) {
+                        cobalt_gfx_fill_quad(dev, dev->gfx.grm_vx, dev->gfx.grm_vy, (uint8_t) (dev->gfx.grm_color1 & 0xFFu));
+                        dev->gfx.grm_nverts = 0;
                     }
                 }
-            } else {
-                dev->gfx.g2d_in_quad = 0;
-                dev->gfx.g2d_nverts = 0;
             }
-        } else {
-            dev->gfx.g2d_in_quad = 0;
-            dev->gfx.g2d_nverts = 0;
+        } else if (w == 0x18A33068u) {
+            uint32_t lane;
+            dev->gfx.grm_solid_active = 0;
+            if (dev->gfx.grm_nqverts < 4u) {
+                for (lane = 0; lane < 4u; lane++)
+                    dev->gfx.grm_qu[dev->gfx.grm_nqverts][lane] = cobalt_gfx_payload_word(dev, slot, i + 1u + lane);
+                dev->gfx.grm_nqverts++;
+                if (dev->gfx.grm_nqverts == 4u) {
+                    cobalt_gfx_exec_quad68(dev);
+                    dev->gfx.grm_nqverts = 0;
+                }
+            }
         }
 
         i += np + 1u;

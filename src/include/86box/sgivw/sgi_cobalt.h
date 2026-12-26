@@ -138,13 +138,24 @@ typedef struct co_t
         uint32_t   kick_pending;                     /* deferred doorbell while busy */
         uint32_t   grm_tlb[4096];                    /* GRM stream-loaded page table (PFN) */
         uint32_t   grm_desc[64];                     /* GRM descriptor words by descid */
-        uint32_t   g2d_solid;                        /* solid fill color state */
-        uint32_t   g2d_fg;                           /* 1bpp foreground color state */
-        uint32_t   g2d_in_quad;                      /* quad vertex batch active */
-        uint32_t   g2d_nverts;                       /* vertices in batch */
+        /* GRM 2D drawing state (persists across user packets). */
+        uint32_t   grm_tag_dst;                      /* 0x91AA0020 destination tag */
+        uint32_t   grm_tag_src;                      /* 0x93CC0080 source tag */
+        uint32_t   grm_mode;                         /* 0x80003020 mode */
+        uint32_t   grm_src_mode;                     /* 0x91EA2040 source mode */
+        uint32_t   grm_color0;                       /* 0x91CA1020 background color */
+        uint32_t   grm_color1;                       /* 0x18E84020 foreground/solid color */
+        uint32_t   grm_mask;                         /* 0x04841020 32-bit pixel mask */
+        uint32_t   grm_mask_ctl;                     /* 0x04640020 mask control */
+        uint32_t   grm_origin;                       /* 0x9845B020 (y<<16 | x) origin */
+        uint32_t   grm_draw_cmd;                     /* 0x18002020 primitive control */
+        uint32_t   grm_solid_active;                 /* solid quad state from 0x18E84020 */
+        uint32_t   grm_nverts;                       /* collected 0x18A33060 vertices */
+        uint32_t   grm_nqverts;                      /* collected 0x18A33068 vertices */
         uint32_t   last_draw_seq;                    /* last drawn user packet serial */
-        float      g2d_vx[4];
-        float      g2d_vy[4];
+        float      grm_vx[4];
+        float      grm_vy[4];
+        uint32_t   grm_qu[4][4];                     /* 0x18A33068 raw quad words */
         pc_timer_t complete_timer;
         pc_timer_t vblank_timer;
         pc_timer_t vblank_low_timer;
