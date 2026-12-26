@@ -37,6 +37,7 @@
 #include <86box/timer.h>
 #include <86box/upi42.h>
 #include <86box/plat_unused.h>
+#include <86box/m_mindset.h>
 
 #define MIND_SND_ROM_FILE "roms/sound/mindset/U16_253006-001.bin"
 #define MIND_SND_ROM_SIZE 2048
@@ -599,6 +600,132 @@ static const device_t mindset_snd_module_device = {
     .init          = mind_snd_init,
     .close         = mind_snd_close,
     .reset         = mind_snd_reset,
+    .available     = NULL,
+    .speed_changed = NULL,
+    .force_redraw  = NULL,
+    .config        = NULL
+};
+
+/* The board's built-in beeper (BP1): U17 P2.5 drives it through a 74S04
+   inverter, so the pin is active low.  It is a self-oscillating fixed-tone
+   part with no pitch control; the firmware only switches it on and off.
+   The reference tone used here is the 2.731 kHz, 20 ms-edged prompt tone
+   from the project's own 1.wav (the real BP1 pitch is not documented). */
+#define MIND_BEEP_FREQ_HZ  2731.0
+#define MIND_BEEP_AMP      8192.0
+#define MIND_BEEP_FADE_MS  20.0
+#define MIND_BEEP_PI       3.14159265358979323846
+
+typedef struct {
+    void  *source;
+    double phase;
+    double env;
+    int    on;
+} mindset_beeper_t;
+
+static mindset_beeper_t *mindset_beeper;
+
+void
+mindset_beeper_set(int on)
+{
+    mindset_beeper_t *dev = mindset_beeper;
+
+    if (dev == NULL)
+        return;
+
+    on = !!on;
+    if (on && !dev->on)
+        dev->phase = 0.0;
+    dev->on = on;
+}
+
+static void
+mind_beep_get_buffer(int32_t *buffer, uint16_t len, void *priv)
+{
+    mindset_beeper_t *dev = (mindset_beeper_t *) priv;
+    int               rate;
+
+    if (dev->source == NULL)
+        return;
+
+    rate = sound_source_get_rate(dev->source);
+    if (rate <= 0)
+        return;
+
+    const double step     = MIND_BEEP_FREQ_HZ / (double) rate;
+    const double env_step = 1000.0 / (MIND_BEEP_FADE_MS * (double) rate);
+
+    for (uint16_t c = 0; c < len; c++) {
+        if (dev->on) {
+            if (dev->env < 1.0) {
+                dev->env += env_step;
+                if (dev->env > 1.0)
+                    dev->env = 1.0;
+            }
+        } else if (dev->env > 0.0) {
+            dev->env -= env_step;
+            if (dev->env < 0.0)
+                dev->env = 0.0;
+        }
+
+        if (dev->env <= 0.0) {
+            dev->phase = 0.0;
+            continue;
+        }
+
+        const int32_t sample = (int32_t) (sin(2.0 * MIND_BEEP_PI * dev->phase) *
+                                           MIND_BEEP_AMP * dev->env);
+
+        dev->phase += step;
+        if (dev->phase >= 1.0)
+            dev->phase -= floor(dev->phase);
+
+        buffer[c * 2]       += sample;
+        buffer[(c * 2) + 1] += sample;
+    }
+}
+
+static void *
+mind_beep_init(UNUSED(const device_t *info))
+{
+    mindset_beeper_t *dev = (mindset_beeper_t *) calloc(1, sizeof(mindset_beeper_t));
+
+    if (dev == NULL)
+        return NULL;
+
+    dev->source = sound_source_add_stream(I_NORMAL, mind_beep_get_buffer, dev);
+    if (dev->source != NULL)
+        sound_source_set_label(dev->source, "Mindset Beeper");
+
+    mindset_beeper = dev;
+    return dev;
+}
+
+static void
+mind_beep_close(void *priv)
+{
+    mindset_beeper_t *dev = (mindset_beeper_t *) priv;
+
+    if (dev == NULL)
+        return;
+
+    if (dev->source != NULL)
+        sound_source_remove(dev->source);
+
+    if (mindset_beeper == dev)
+        mindset_beeper = NULL;
+
+    free(dev);
+}
+
+const device_t mindset_beeper_device = {
+    .name          = "Mindset Beeper",
+    .internal_name = "mindset_beeper",
+    .flags         = 0,
+    .local         = 0,
+    .init          = mind_beep_init,
+    .close         = mind_beep_close,
+    .reset         = NULL,
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,

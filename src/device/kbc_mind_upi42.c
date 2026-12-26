@@ -88,6 +88,7 @@ struct kbc_mindset {
     uint64_t   acc;  /* fractional machine cycles it is owed */
     int        irq;  /* the firmware's INT pin, the other driver of INT3 */
     int        p27;  /* P2.7: the firmware drives INT3 low to signal */
+    int        beep; /* P2.5: active-low beeper drive */
     uint8_t    idx;  /* register index latched from the index port */
 
     pc_timer_t timer;     /* the on-demand advancement slice timer */
@@ -184,21 +185,30 @@ kbc_mindset_irq_out(void *priv, int level)
     kbc_mindset_update_int3(dev);
 }
 
-/* The firmware's P2 carries the three front LEDs in bits 0-2 and the module
-   sockets' mode in bit 6: low puts every socket's window into its ID mode,
-   high gives them back to the modules. Bit 7 is the INT3 line, driven low
-   while the firmware has something for the host. The BIOS sets and clears
-   bit 6 around its scan for installed modules. */
+/* The firmware's P2 carries the three front LEDs in bits 0-2, the active-low
+   beeper drive in bit 5, and the module sockets' mode in bit 6: low puts
+   every socket's window into its ID mode, high gives them back to the
+   modules. Bit 7 is the INT3 line, driven low while the firmware has
+   something for the host. The BIOS sets and clears bit 6 around its scan for
+   installed modules. */
 static void
 kbc_mindset_port_out(void *priv, int port, uint8_t val)
 {
     kbc_mindset_t *dev = priv;
+    int            beep;
 
     if ((dev == NULL) || (port != 2))
         return;
 
     if ((dev->hooks != NULL) && (dev->hooks->module_window_id != NULL))
         dev->hooks->module_window_id(!(val & 0x40));
+
+    beep = !(val & 0x20);
+    if (dev->beep != beep) {
+        dev->beep = beep;
+        if ((dev->hooks != NULL) && (dev->hooks->beeper != NULL))
+            dev->hooks->beeper(beep);
+    }
 
     if (dev->p27 != !(val & 0x80)) {
         dev->p27 = !(val & 0x80);

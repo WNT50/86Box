@@ -184,6 +184,12 @@ mind_sys_display_device(int tv)
     mindset_video_set_display_device(tv);
 }
 
+static void
+mind_sys_beeper(int on)
+{
+    mindset_beeper_set(on);
+}
+
 static const kbc_mindset_hooks_t mind_sys_hooks = {
     .kbd_t0           = mind_sys_kbd_t0,
     .kbd_advance      = mind_sys_kbd_advance,
@@ -193,7 +199,8 @@ static const kbc_mindset_hooks_t mind_sys_hooks = {
     .gcp_irq          = mind_sys_gcp_irq,
     .irq_out          = mind_sys_irq_out,
     .display_device   = mind_sys_display_device,
-    .module_window_id = mind_sys_module_window
+    .module_window_id = mind_sys_module_window,
+    .beeper           = mind_sys_beeper
 };
 
 /* The display leaves two separate lines: INT1 is vertical blank, held as a
@@ -525,6 +532,11 @@ machine_mindset_init(const machine_t *model)
     /* The keyboard's own 8749 scans the matrix and shifts its scan codes to
        the system controller's T0 pin. */
     if (device_add(&keyboard_mindset_device) == NULL)
+        return 0;
+
+    /* The board's fixed-tone beeper is driven by the system controller's
+       active-low P2.5 pin. */
+    if (device_add(&mindset_beeper_device) == NULL)
         return 0;
 
     /* The system controller runs its firmware as a device of its own, with
