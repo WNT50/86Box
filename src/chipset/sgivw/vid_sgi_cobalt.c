@@ -30,6 +30,7 @@
 #include <86box/chipset.h>
 
 #include <86box/sgivw/sgi_cobalt.h>
+#include <86box/sgivw/vid_sgi_arsenic.h>
 
 #ifdef ENABLE_COBALT_GFX_LOG
 int co_gfx_do_log = ENABLE_COBALT_GFX_LOG;
@@ -709,18 +710,94 @@ cobalt_gfx_pkt_win_write32(uint32_t addr, uint32_t val, void *priv)
     mem_writel_phys(ram, val);
 }
 
-static uint32_t
-cobalt_gfx_fb_win_ram(uint32_t addr)
+static uint32_t fb_win_cached_base = 0, fb_win_cached_entry = 0, fb_win_cached_taddr = 0;
+
+/* Translate a bus address in the 0x82000000 linear/Drop aperture to a physical
+   address, mirroring how arsenic_blit_frame() scans the active mode out. */
+static int
+cobalt_gfx_fb_win_pa(co_t *dev, uint32_t addr, uint32_t *pa_out)
 {
-    return CO_GFX_FB_WIN_RAM_BASE + (addr - CO_GFX_FB_WIN_BASE);
+    uint32_t off  = addr - CO_GFX_FB_WIN_BASE;
+    ars_t   *ars  = (ars_t *) device_get_priv(&arsenic_device);
+    uint32_t fb   = ars ? ars->regs[VW_ARS_REG_FB_CTRL] : 0u;
+    uint32_t tile = ars ? ars->regs[VW_ARS_REG_FB_PARAMS] : 0u;
+
+    if ((fb & 3u) != 0u && (fb & 2u) == 0u) {
+        uint32_t tiles  = (tile >> 5) & 0xFFu;
+        uint32_t rhs    = tile & 0x1Fu;
+        uint32_t depth  = (tile >> 13) & 3u;
+        uint32_t fb_bpp = (depth == 0u) ? 1u : ((depth == 1u) ? 2u : 4u);
+
+        if (fb_bpp == 1u && tiles > 0u) {
+            if (rhs == 0u) {
+                /* SETUPDD's 1024x768 8bpp setup mode: Arsenic reads 1024-byte
+                   rows at a fixed 0x2000-byte physical stride starting at
+                   the first non-zero tile table entry. */
+                uint32_t base  = fb & 0xfffffe00u;
+                uint32_t taddr = 0, i, hi;
+
+                if (fb_win_cached_taddr && fb_win_cached_base == base &&
+                    ((uint32_t) mem_readw_phys(fb_win_cached_entry) << 16) == fb_win_cached_taddr) {
+                    taddr = fb_win_cached_taddr;
+                } else {
+                    for (i = 0; i < 4096u; i++) {
+                        hi = (uint32_t) mem_readw_phys(base + i * 2u) << 16;
+                        if (hi != 0u) {
+                            taddr = hi;
+                            fb_win_cached_base  = base;
+                            fb_win_cached_entry = base + i * 2u;
+                            fb_win_cached_taddr = hi;
+                            break;
+                        }
+                    }
+                }
+                if (!taddr)
+                    taddr = CO_GFX_FB_WIN_RAM_BASE;
+                *pa_out = taddr + off;
+                return 1;
+            }
+
+            /* Standard 8 bpp GRM tiled surface (e.g. NT4 GUI): window rows
+               use an 8 KB virtual stride and columns beyond the tile row
+               pitch (wcols * 512) are not part of the GRM surface. */
+            {
+                uint32_t dw    = dev->gfx.grm_desc[2];
+                uint32_t pb    = dw ? (dw >> 21) : 16u;
+                uint32_t wcols = dw ? ((dw >> 14) & 0x7Fu) : 2u;
+                uint32_t x_col = off & 0x1FFFu;
+                uint32_t y_row = off >> 13;
+                uint32_t tlb_idx, pfn;
+
+                if (!wcols || wcols > 32u)
+                    wcols = 2u;
+                if (x_col >= wcols * 512u)
+                    return 0;
+
+                tlb_idx = pb + (y_row >> 7) * wcols + (x_col >> 9);
+                if (tlb_idx >= 4096u)
+                    return 0;
+                pfn = dev->gfx.grm_tlb[tlb_idx] & 0xFFFFFFu;
+                if (!pfn)
+                    return 0;
+
+                *pa_out = (pfn << 12) + (y_row & 127u) * 512u + (x_col & 511u);
+                return 1;
+            }
+        }
+    }
+
+    /* Linear scanout and other depths keep the direct framebuffer mapping. */
+    *pa_out = CO_GFX_FB_WIN_RAM_BASE + off;
+    return 1;
 }
 
 static uint8_t
 cobalt_gfx_fb_win_read8(uint32_t addr, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+    uint32_t ram;
 
-    if ((uint64_t) ram >= (uint64_t) mem_ram_size())
+    if (!cobalt_gfx_fb_win_pa((co_t *) priv, addr, &ram) ||
+        (uint64_t) ram >= (uint64_t) mem_ram_size())
         return 0xFF;
     return mem_readb_phys(ram);
 }
@@ -728,29 +805,29 @@ cobalt_gfx_fb_win_read8(uint32_t addr, void *priv)
 static uint16_t
 cobalt_gfx_fb_win_read16(uint32_t addr, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+    uint8_t lo = cobalt_gfx_fb_win_read8(addr, priv);
+    uint8_t hi = cobalt_gfx_fb_win_read8(addr + 1u, priv);
 
-    if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
-        return 0xFFFF;
-    return mem_readw_phys(ram);
+    return (uint16_t) (lo | ((uint16_t) hi << 8));
 }
 
 static uint32_t
 cobalt_gfx_fb_win_read32(uint32_t addr, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+    uint32_t v = 0, k;
 
-    if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
-        return 0xFFFFFFFFu;
-    return mem_readl_phys(ram);
+    for (k = 0; k < 4u; k++)
+        v |= (uint32_t) cobalt_gfx_fb_win_read8(addr + k, priv) << (k * 8);
+    return v;
 }
 
 static void
 cobalt_gfx_fb_win_write8(uint32_t addr, uint8_t val, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+    uint32_t ram;
 
-    if ((uint64_t) ram >= (uint64_t) mem_ram_size())
+    if (!cobalt_gfx_fb_win_pa((co_t *) priv, addr, &ram) ||
+        (uint64_t) ram >= (uint64_t) mem_ram_size())
         return;
     mem_writeb_phys(ram, val);
 }
@@ -758,21 +835,17 @@ cobalt_gfx_fb_win_write8(uint32_t addr, uint8_t val, void *priv)
 static void
 cobalt_gfx_fb_win_write16(uint32_t addr, uint16_t val, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
-
-    if ((uint64_t) ram + 2 > (uint64_t) mem_ram_size())
-        return;
-    mem_writew_phys(ram, val);
+    cobalt_gfx_fb_win_write8(addr, (uint8_t) (val & 0xFFu), priv);
+    cobalt_gfx_fb_win_write8(addr + 1u, (uint8_t) (val >> 8), priv);
 }
 
 static void
 cobalt_gfx_fb_win_write32(uint32_t addr, uint32_t val, void *priv)
 {
-    uint32_t ram = cobalt_gfx_fb_win_ram(addr);
+    uint32_t k;
 
-    if ((uint64_t) ram + 4 > (uint64_t) mem_ram_size())
-        return;
-    mem_writel_phys(ram, val);
+    for (k = 0; k < 4u; k++)
+        cobalt_gfx_fb_win_write8(addr + k, (uint8_t) (val >> (k * 8)), priv);
 }
 
 static void
