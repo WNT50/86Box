@@ -317,8 +317,8 @@ cobalt_gfx_fb_win_pa(co_t *dev, uint32_t addr, uint32_t *pa_out)
         uint32_t depth  = (tile >> 13) & 3u;
         uint32_t fb_bpp = (depth == 0u) ? 1u : ((depth == 1u) ? 2u : 4u);
 
-        if (fb_bpp == 1u && tiles > 0u) {
-            if (rhs == 0u) {
+        if (tiles > 0u) {
+            if (fb_bpp == 1u && rhs == 0u) {
                 /* SETUPDD's 1024x768 8bpp setup mode: Arsenic reads 1024-byte
                    rows at a fixed 0x2000-byte physical stride starting at
                    the first non-zero tile table entry. */
@@ -346,7 +346,7 @@ cobalt_gfx_fb_win_pa(co_t *dev, uint32_t addr, uint32_t *pa_out)
                 return 1;
             }
 
-            /* Standard 8 bpp GRM tiled surface (e.g. NT4 GUI): window rows
+            /* Standard byte-addressed GRM tiled surface (e.g. NT4 GUI): window rows
                use an 8 KB virtual stride and columns beyond the tile row
                pitch (wcols * 512) are not part of the GRM surface. */
             {
@@ -375,7 +375,7 @@ cobalt_gfx_fb_win_pa(co_t *dev, uint32_t addr, uint32_t *pa_out)
         }
     }
 
-    /* Linear scanout and other depths keep the direct framebuffer mapping. */
+    /* Linear scanout and unconfigured surfaces keep the direct framebuffer mapping. */
     *pa_out = CO_GFX_FB_WIN_RAM_BASE + off;
     return 1;
 }

@@ -268,14 +268,10 @@ static const uint8_t arsenic_lcd_edid[128] = {
    WID table (bits 4..2 of mode_regs[0]) says how a pixel is laid out: the
    Linux driver uses I8 for 8 bpp, RGBA5 for 16 bpp and RGB8 for 32 bpp. */
 static uint32_t
-arsenic_pixel(ars_t *dev, uint32_t base, uint32_t pos)
+arsenic_decode_pixel(ars_t *dev, uint32_t v)
 {
-    uint32_t v;
-
     switch (dev->fb_bpp) {
         case 2:
-            v = mem_readw_phys(base + pos);
-
             switch (dev->fb_cmode) {
                 case 3:
                     /* RGB4: four bits per channel, as the WID name says and
@@ -312,8 +308,6 @@ arsenic_pixel(ars_t *dev, uint32_t base, uint32_t pos)
             }
 
         case 4:
-            v = mem_readl_phys(base + pos);
-
             /* 32 bpp pixels use the same packing as the colour map,
                0xRRGGBB00, with a zero in the lowest byte: a sample of the
                desktop background reads 3A6EA500 and the button face
@@ -322,13 +316,23 @@ arsenic_pixel(ars_t *dev, uint32_t base, uint32_t pos)
             return 0xff000000 | ((v >> 8) & 0x00ffffff);
 
         default: {
-            uint8_t idx = mem_readb_phys(base + pos);
+            uint8_t idx = (uint8_t) v;
 
             v = dev->regs[VW_ARS_REG_COLOR_MAP_START + idx];
 
             return 0xff000000 | (v >> 8);
         }
     }
+}
+
+static uint32_t
+arsenic_pixel(ars_t *dev, uint32_t base, uint32_t pos)
+{
+    uint32_t addr = base + pos;
+    uint32_t v = (dev->fb_bpp == 4) ? mem_readl_phys(addr) :
+                 (dev->fb_bpp == 2) ? mem_readw_phys(addr) : mem_readb_phys(addr);
+
+    return arsenic_decode_pixel(dev, v);
 }
 
 /* One pixel of an 8 bpp tile: the colour map entry holds R<<24|G<<16|B<<8. */
@@ -542,8 +546,8 @@ arsenic_blit_frame(ars_t *dev)
     /* FRM_CONTROL bit 1 selects linear scanout.  With it clear the frame
        buffer address is a table of 16-bit entries holding the top 16 bits
        of 64 KB tile addresses, each a 512-byte by 128-line tile. */
-    if (((fb & 0x00000002) == 0) && (dev->fb_bpp == 1) && ((tiles > 0) || (rhs > 0))) {
-        if (rhs == 0) {
+    if (((fb & 0x00000002) == 0) && ((tiles > 0) || (rhs > 0))) {
+        if (dev->fb_bpp == 1 && rhs == 0) {
             /* The 8 bpp set-up mode leaves the remainder empty and has
                SETUPDD draw 1024-byte rows at a 0x2000-byte stride from the
                first tile's physical address; keep scanning that layout. */
@@ -571,9 +575,10 @@ arsenic_blit_frame(ars_t *dev)
         } else {
             /* Standard tile layout: each 64 KB tile holds 128 lines of 512
                bytes, and the table lists the tiles of each 128-line band. */
+            int      pixels_per_tile = 512 / dev->fb_bpp;
             int      cols  = tile_cols;
             int      bands = (height + 127) >> 7;
-            uint32_t tbase[64];
+            uint32_t tbase[256]; /* 2048 x 2048 at four bytes per pixel */
             int      n = bands * cols;
             int      y;
 
@@ -588,34 +593,37 @@ arsenic_blit_frame(ars_t *dev)
                 int row  = y & 127;
                 int c;
 
-                for (c = 0; (c < cols) && ((c * 512) < width); c++) {
+                for (c = 0; (c < cols) && ((c * pixels_per_tile) < width); c++) {
                     int      idx = band * cols + c;
-                    int      x0  = c * 512;
+                    int      x0  = c * pixels_per_tile;
                     int      len = width - x0;
                     uint32_t addr;
                     const uint8_t *src;
 
                     if (idx >= n)
                         break;
-                    if (len > 512)
-                        len = 512;
+                    if (len > pixels_per_tile)
+                        len = pixels_per_tile;
                     if (tbase[idx] == 0)
                         continue;
 
                     addr = tbase[idx] + (uint32_t) row * 512;
-                    src  = mem_phys_ptr(addr, (uint32_t) len);
-                    if (src != NULL) {
-                        int i;
+                    src  = mem_phys_ptr(addr, (uint32_t) (len * dev->fb_bpp));
+                    for (int i = 0; i < len; i++) {
+                        uint32_t pos = (uint32_t) (i * dev->fb_bpp);
+                        uint32_t pixel;
 
-                        for (i = 0; i < len; i++)
-                            dev->monitor->target_buffer->line[y][x0 + i] =
-                                arsenic_index_pixel(dev, src[i]);
-                    } else {
-                        int i;
-
-                        for (i = 0; i < len; i++)
-                            dev->monitor->target_buffer->line[y][x0 + i] =
-                                arsenic_index_pixel(dev, mem_readb_phys(addr + (uint32_t) i));
+                        if (!src)
+                            pixel = arsenic_pixel(dev, addr, pos);
+                        else {
+                            uint32_t v = src[pos];
+                            if (dev->fb_bpp >= 2)
+                                v |= (uint32_t) src[pos + 1] << 8;
+                            if (dev->fb_bpp == 4)
+                                v |= ((uint32_t) src[pos + 2] << 16) | ((uint32_t) src[pos + 3] << 24);
+                            pixel = arsenic_decode_pixel(dev, v);
+                        }
+                        dev->monitor->target_buffer->line[y][x0 + i] = pixel;
                     }
                 }
             }
