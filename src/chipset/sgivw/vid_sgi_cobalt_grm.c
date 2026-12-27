@@ -815,7 +815,14 @@ cobalt_gfx_complete(void *priv)
 
     dev->gfx.busy = 0;
     dev->gfx.pkt_page = slot;
-    dev->gfx.ctrl[CO_GFX_REG_PKT] = (slot << 12) | 0x400;
+    /* A queued kick can revisit an already retired context link after
+       EVENT is acknowledged. SGCOMP's DPC still needs the completed
+       user offset in PKT. Only stop an empty kick at its own offset
+       if that offset is still selected. */
+    if (count || (dev->gfx.ctrl[CO_GFX_REG_PKT] >> 12) == slot)
+        dev->gfx.ctrl[CO_GFX_REG_PKT] = (slot << 12) | 0x400;
+    if (!count && dev->gfx.trace)
+        cobalt_gfx_trace(dev, 'E', slot, cobalt_gfx_slot_read32(dev, slot), dev->gfx.ctrl[CO_GFX_REG_PKT]);
 
     if (dev->gfx.kick_pending) {
         dev->gfx.kick_pending = 0;

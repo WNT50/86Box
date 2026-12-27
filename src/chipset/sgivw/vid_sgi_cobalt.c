@@ -97,6 +97,8 @@ cobalt_gfx_mmio_write32(uint32_t addr, uint32_t val, void* priv)
     }
 
     if ((off >= CO_GFX_SHADOW_BASE) && (off < (CO_GFX_SHADOW_BASE + 3 * 4))) {
+        if (dev->gfx.trace)
+            cobalt_gfx_trace(dev, 'w', off, val, cpu_state.pc);
         dev->gfx.shadow[(off - CO_GFX_SHADOW_BASE) >> 2] = val;
         return;
     }
@@ -114,12 +116,16 @@ cobalt_gfx_mmio_write32(uint32_t addr, uint32_t val, void* priv)
 
     switch (off - CO_GFX_CTRL_BASE) {
         case CO_GFX_REG_PKT * 4:
+            if (dev->gfx.trace)
+                cobalt_gfx_trace(dev, 'w', off, val, cpu_state.pc);
             dev->gfx.ctrl[CO_GFX_REG_PKT] = val;
             if (val & CO_GFX_PKT_FLAG_GO)
                 cobalt_gfx_start(dev, val >> 12);
             break;
 
         case CO_GFX_REG_DOORBELL * 4:
+            if (dev->gfx.trace)
+                cobalt_gfx_trace(dev, 'w', off, val, cpu_state.pc);
             dev->gfx.ctrl[CO_GFX_REG_DOORBELL] = val;
             if (val & CO_GFX_DOORBELL_KICK)
                 cobalt_gfx_start(dev, dev->gfx.ctrl[CO_GFX_REG_PKT] >> 12);
@@ -165,6 +171,10 @@ cobalt_gfx_read(uint32_t addr, void* priv)
         if (!dev->gfx.busy)
             val |= CO_GFX_EVENT_IDLE;
     }
+
+    if (dev->gfx.trace && (off == CO_GFX_CTRL_BASE + CO_GFX_REG_PKT * 4 ||
+                           (off >= CO_GFX_SHADOW_BASE && off < CO_GFX_SHADOW_BASE + 12)))
+        cobalt_gfx_trace(dev, 'r', off, val, cpu_state.pc);
 
     /* The retrace and interrupt handlers poll the status registers. */
     if ((off != CO_GFX_CTRL_BASE + CO_GFX_REG_STATUS * 4) && (off != CO_GFX_CTRL_BASE + CO_GFX_REG_EVENT * 4))
