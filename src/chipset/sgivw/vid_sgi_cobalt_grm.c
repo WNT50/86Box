@@ -566,19 +566,62 @@ cobalt_gfx_exec_dma68(co_t *dev)
     }
 }
 
+/* _DrvLineTo uses the same two vertices as the mask expander. Include
+   the first pixel and exclude the last so shared endpoints toggle once
+   under XOR. Clip at the pixel write to preserve the line's phase. */
+static void
+cobalt_gfx_line(co_t *dev, uint32_t pb, uint32_t wc, int x, int y, int x1, int y1, uint32_t color)
+{
+    int sx = x < x1 ? 1 : -1;
+    int sy = y < y1 ? 1 : -1;
+    int dx = (x1 - x) * sx;
+    int dy = (y1 - y) * sy;
+    int error = dx - dy;
+
+    while (x != x1 || y != y1) {
+        int twice = 2 * error;
+
+        cobalt_gfx_blit_pixel(dev, pb, wc, x, y, color);
+        if (twice > -dy) {
+            error -= dy;
+            x += sx;
+        }
+        if (twice < dx) {
+            error += dx;
+            y += sy;
+        }
+    }
+}
+
 static void
 cobalt_gfx_exec_seg60(co_t *dev)
 {
     uint32_t pb_d, wc_d, w, i;
     int ox = (int) (dev->gfx.grm_origin & 0xFFFFu);
     int oy = (int) ((dev->gfx.grm_origin >> 16) & 0xFFFFu);
+
+    /* Bound guest coordinates before converting floats and stepping a line. */
+    for (i = 0; i < 2; i++) {
+        if (!(dev->gfx.grm_vx[i] >= -32768.0f && dev->gfx.grm_vx[i] <= 32767.0f &&
+              dev->gfx.grm_vy[i] >= -32768.0f && dev->gfx.grm_vy[i] <= 32767.0f))
+            return;
+    }
     int x0 = (int) (dev->gfx.grm_vx[0] >= 0.0f ? dev->gfx.grm_vx[0] + 0.5f : dev->gfx.grm_vx[0] - 0.5f) + ox;
     int y0 = (int) (dev->gfx.grm_vy[0] >= 0.0f ? dev->gfx.grm_vy[0] + 0.5f : dev->gfx.grm_vy[0] - 0.5f) + oy;
     int x1 = (int) (dev->gfx.grm_vx[1] >= 0.0f ? dev->gfx.grm_vx[1] + 0.5f : dev->gfx.grm_vx[1] - 0.5f) + ox;
     int y1 = (int) (dev->gfx.grm_vy[1] >= 0.0f ? dev->gfx.grm_vy[1] + 0.5f : dev->gfx.grm_vy[1] - 0.5f) + oy;
     int xa, xb;
 
-    if (y0 != y1 || !cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_dst, &pb_d, &wc_d))
+    if (!cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_dst, &pb_d, &wc_d))
+        return;
+
+    uint32_t fg = cobalt_gfx_pack_color(dev->gfx.grm_tag_dst, dev->gfx.grm_color1);
+    if ((dev->gfx.grm_mode & ~0x01000000u) == 0) {
+        cobalt_gfx_line(dev, pb_d, wc_d, x0, y0, x1, y1, fg);
+        return;
+    }
+
+    if (y0 != y1)
         return;
     xa = (x0 < x1) ? x0 : x1;
     xb = (x0 < x1) ? x1 : x0;
@@ -590,7 +633,6 @@ cobalt_gfx_exec_seg60(co_t *dev)
         return;
 
     uint32_t mask = dev->gfx.grm_mask >> offset;
-    uint32_t fg = cobalt_gfx_pack_color(dev->gfx.grm_tag_dst, dev->gfx.grm_color1);
     uint32_t bg = cobalt_gfx_pack_color(dev->gfx.grm_tag_dst, dev->gfx.grm_color0);
     /* Transparent text leaves clear bits untouched. Opaque 1bpp
        expansion (0xA000) uses the same foreground bit polarity. */
