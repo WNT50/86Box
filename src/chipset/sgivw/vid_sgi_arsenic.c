@@ -631,6 +631,10 @@ arsenic_blit_frame(ars_t *dev)
             video_force_resize_set_monitor(0, dev->monitor);
         }
 
+        /* Tiled scanout rebuilds the frame, including the old cursor area.
+           Do not restore that rectangle through the linear aperture. */
+        dev->cursor_on = 0;
+        arsenic_draw_cursor(dev, dev->monitor->target_buffer->line, width, height);
         video_blit_memtoscreen_monitor(0, 0, width, height, dev->monitor);
         return;
     }

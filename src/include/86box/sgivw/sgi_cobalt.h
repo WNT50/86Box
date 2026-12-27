@@ -152,6 +152,7 @@ typedef struct co_t
         uint32_t   grm_src_mode;                     /* 0x91EA2040 source mode */
         uint32_t   grm_color0;                       /* 0x91CA1020 background color */
         uint32_t   grm_color1;                       /* 0x18E84020 foreground/solid color */
+        uint32_t   grm_pattern[2];                   /* 0x04A42040 8x8 monochrome brush */
         uint32_t   grm_mask;                         /* 0x04841020 32-bit pixel mask */
         uint32_t   grm_mask_ctl;                     /* 0x04640020 mask control */
         uint32_t   grm_origin;                       /* 0x9845B020 (y<<16 | x) origin */

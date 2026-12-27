@@ -99,35 +99,6 @@ cobalt_gfx_as_float(uint32_t u)
     return f;
 }
 
-static void
-cobalt_gfx_fill_quad(co_t *dev, const float *vx, const float *vy, uint8_t col)
-{
-    float minx = vx[0], maxx = vx[0], miny = vy[0], maxy = vy[0];
-    int x, y, x0, x1, y0, y1;
-    int i;
-
-    /* Only accept axis-aligned closed rectangle quads. */
-    if (vx[0] != vx[3] || vx[1] != vx[2] || vy[0] != vy[1] || vy[2] != vy[3])
-        return;
-
-    for (i = 1; i < 4; i++) {
-        if (vx[i] < minx) minx = vx[i];
-        if (vx[i] > maxx) maxx = vx[i];
-        if (vy[i] < miny) miny = vy[i];
-        if (vy[i] > maxy) maxy = vy[i];
-    }
-    if (minx > 4096.0f || maxx < -1024.0f || miny > 4096.0f || maxy < -1024.0f)
-        return;
-    x0 = (int) minx; if (x0 < 0) x0 = 0;
-    x1 = (int) maxx; if (x1 > 2048) x1 = 2048;
-    y0 = (int) miny; if (y0 < 0) y0 = 0;
-    y1 = (int) maxy; if (y1 > 4096) y1 = 4096;
-
-    for (y = y0; y < y1; y++)
-        for (x = x0; x < x1; x++)
-            cobalt_gfx_screen_pixel(dev, x, y, col);
-}
-
 /* Track GRM stream-loaded page table and descriptor words using strict
    structural signatures (never writes guest memory). */
 static void
@@ -234,6 +205,54 @@ cobalt_gfx_surf_write(co_t *dev, uint32_t pb, uint32_t wcols, int x, int y, uint
     cobalt_gfx_tiled_pixel(dev, pb, wcols, (uint32_t) x, (uint32_t) y, col);
 }
 
+static void
+cobalt_gfx_fill_quad(co_t *dev, const float *vx, const float *vy, uint8_t col)
+{
+    float minx = vx[0], maxx = vx[0], miny = vy[0], maxy = vy[0];
+    int x, y, x0, x1, y0, y1;
+    int i;
+
+    /* Only accept axis-aligned closed rectangle quads. */
+    if (vx[0] != vx[3] || vx[1] != vx[2] || vy[0] != vy[1] || vy[2] != vy[3])
+        return;
+
+    for (i = 1; i < 4; i++) {
+        if (vx[i] < minx) minx = vx[i];
+        if (vx[i] > maxx) maxx = vx[i];
+        if (vy[i] < miny) miny = vy[i];
+        if (vy[i] > maxy) maxy = vy[i];
+    }
+    if (minx > 4096.0f || maxx < -1024.0f || miny > 4096.0f || maxy < -1024.0f)
+        return;
+    x0 = (int) minx; if (x0 < 0) x0 = 0;
+    x1 = (int) maxx; if (x1 > 2048) x1 = 2048;
+    y0 = (int) miny; if (y0 < 0) y0 = 0;
+    y1 = (int) maxy; if (y1 > 4096) y1 = 4096;
+
+    /* Patterned XOR rectangles (e.g. the keyboard focus outline). */
+    if (dev->gfx.grm_mode == 0x0100C000u && dev->gfx.grm_rop == 0x60000000u) {
+        uint32_t pb, wc;
+
+        if (!cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_dst, &pb, &wc))
+            return;
+        for (y = y0; y < y1; y++) {
+            uint32_t row = dev->gfx.grm_pattern[(y >> 2) & 1] >> ((y & 3) * 8);
+            for (x = x0; x < x1; x++) {
+                uint8_t dst;
+                uint8_t src = (row & (1u << (x & 7))) ? col : (uint8_t) dev->gfx.grm_color0;
+
+                if (cobalt_gfx_surf_read(dev, pb, wc, x, y, &dst))
+                    cobalt_gfx_surf_write(dev, pb, wc, x, y, dst ^ src);
+            }
+        }
+        return;
+    }
+
+    for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++)
+            cobalt_gfx_screen_pixel(dev, x, y, col);
+}
+
 /* DescId 9 is the driver's mapped linear DMA buffer.  In the captured
    0x0B280000 descriptor, code=0, bit 19 marks the special mapping, the
    bits 20:14 field is 32 four-kilobyte pages, and pb=89.  Captured span
@@ -288,12 +307,11 @@ cobalt_gfx_exec_quad68(co_t *dev)
         int reverse_y, reverse_x;
         uint64_t pixels;
 
-        /* Only the default ROP state is treated as a direct copy.  The
-           driver's 0x60000000 and other encoded logic operations are not
-           equivalent to SRCCOPY and remain unsupported until their truth
-           table is verified.  Likewise, limit this path to the captured
-           non-overlap control word. */
-        if (dev->gfx.grm_rop != 0u || dev->gfx.grm_draw_cmd != 0x80000000u)
+        /* The driver leaves the 0x40000000 logic word latched after returning
+           to plain copy mode. Never apply this exception with logic enabled. */
+        if (dev->gfx.grm_draw_cmd != 0x80000000u ||
+            (dev->gfx.grm_rop != 0u &&
+             !(dev->gfx.grm_mode == 0x000C0000u && dev->gfx.grm_rop == 0x40000000u)))
             return;
         if ((dev->gfx.grm_mode & 0x00FFFFFFu) != 0x000C0000u)
             return;
@@ -364,12 +382,12 @@ cobalt_gfx_exec_quad68(co_t *dev)
             wc_s = wc_d;
         }
 
-        /* Glyph-cache pixels are non-zero on strokes and zero on background;
+        /* SGCODD expands glyphs as black strokes on a white cache surface;
            draw only strokes using color 1's index field (bits 15:8). */
         for (row = 0; row < h; row++)
             for (col = 0; col < w; col++) {
                 uint8_t v = 0;
-                if (cobalt_gfx_surf_read(dev, pb_s, wc_s, sx0 + col, sy0 + row, &v) && v)
+                if (cobalt_gfx_surf_read(dev, pb_s, wc_s, sx0 + col, sy0 + row, &v) && !v)
                     cobalt_gfx_surf_write(dev, pb_d, wc_d, dx0 + col, dy0 + row, glyph_color);
             }
     }
@@ -440,9 +458,8 @@ cobalt_gfx_exec_seg60(co_t *dev)
     /* Captured text and stipple spans all use a zero source bit offset.  The
        low control byte changes how the mask is aligned; until that transform
        is verified, reject non-zero offsets instead of drawing shifted pixels. */
-    /* SGCODD uses mode 0x2000 as transparent 1bpp text (bit=1 in color1,
-       bit=0 left untouched), and other 0xA000-style modes write both bits
-       with color0 on mask=1 and color1 on mask=0. */
+    /* Transparent text leaves clear bits untouched. Opaque 1bpp
+       expansion (0xA000) uses the same foreground bit polarity. */
     if (dev->gfx.grm_mode == 0x2000u) {
         for (i = 0; i < w; i++)
             if ((dev->gfx.grm_mask >> i) & 1u)
@@ -450,7 +467,7 @@ cobalt_gfx_exec_seg60(co_t *dev)
     } else {
         for (i = 0; i < w; i++) {
             uint8_t col = ((dev->gfx.grm_mask >> i) & 1u) ?
-                          (uint8_t) (dev->gfx.grm_color0 & 0xFFu) : (uint8_t) (dev->gfx.grm_color1 & 0xFFu);
+                          (uint8_t) dev->gfx.grm_color1 : (uint8_t) dev->gfx.grm_color0;
             cobalt_gfx_surf_write(dev, pb_d, wc_d, xa + (int) i, y0, col);
         }
     }
@@ -568,6 +585,9 @@ cobalt_gfx_exec_user(co_t *dev, uint32_t slot, uint32_t desc)
             dev->gfx.grm_draw_cmd = cobalt_gfx_payload_word(dev, slot, i + 1u);
             dev->gfx.grm_nverts = 0;
             dev->gfx.grm_nqverts = 0;
+        } else if (w == 0x04A42040u) {
+            dev->gfx.grm_pattern[0] = cobalt_gfx_payload_word(dev, slot, i + 1u);
+            dev->gfx.grm_pattern[1] = cobalt_gfx_payload_word(dev, slot, i + 2u);
         } else if (w == 0x04841020u) {
             dev->gfx.grm_mask = cobalt_gfx_payload_word(dev, slot, i + 1u);
             dev->gfx.grm_solid_active = 0;
