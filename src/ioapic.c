@@ -16,6 +16,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <inttypes.h>
 #include <string.h>
 #include <stdlib.h>
 #define HAVE_STDARG_H
@@ -144,6 +145,7 @@ typedef struct ioapic_t {
 #define IOAPIC_DELIVERY_EXTINT IOAPIC_82093AA_DELIVERY_EXTINT
 
 static ioapic_t *ioapic_global;
+static int       ide_irq_trace;
 
 static void ioapic_lapic_reset(ioapic_t *dev);
 static int  ioapic_chip_state_save(ioapic_t *dev, ioapic_state_t *state);
@@ -875,6 +877,9 @@ ioapic_legacy_irq(uint16_t mask, int level, int set)
 
         uint32_t low = dev->ioapic_redir[pin * 2];
 
+        if (ide_irq_trace && set && irq >= 14)
+            pclog("IDEAPIC t=%" PRIu64 " irq=%u pin=%u set=%i masked=%i low=%08x\n",
+                  (uint64_t) tsc, irq, pin, set, ioapic_redir_masked(low), low);
         if (ioapic_redir_masked(low) && set)
             ioapic_log_masked_irq(dev, irq, pin, level, set, low);
         if (set && ioapic_log_first(&dev->ioapic_irq_log_count[pin], 8))
@@ -1711,6 +1716,8 @@ ioapic_init(UNUSED(const device_t *info))
         return NULL;
     }
 
+    const char *trace = getenv("IDE_IRQ_TRACE");
+    ide_irq_trace = trace && !strcmp(trace, "1");
     dev->expose_mp_tables = !!device_get_config_int("expose_mp_tables");
     /* The board's default: an APIC path, unless disabled or the processor
        fitted has no local APIC to answer at FEE00000h (a K5, K6, 6x86 or

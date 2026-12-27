@@ -775,6 +775,37 @@ ide_irq_update(ide_board_t *dev, UNUSED(int log))
    request before the CPU can take it. */
 #define IDE_COMPLETION_DELAY_US 10
 
+static unsigned ide_completion_delay_us = IDE_COMPLETION_DELAY_US;
+static int      ide_irq_trace;
+
+/* Timing diagnostics are process-local and opt-in. */
+static void
+ide_irq_configure(void)
+{
+    const char *delay = getenv("IDE_COMPLETION_DELAY_US");
+    const char *trace = getenv("IDE_IRQ_TRACE");
+
+    ide_irq_trace = trace && !strcmp(trace, "1");
+    ide_completion_delay_us = IDE_COMPLETION_DELAY_US;
+    if (delay && *delay) {
+        char *end;
+        long us = strtol(delay, &end, 10);
+        if (!*end && us >= 1 && us <= 1000)
+            ide_completion_delay_us = (unsigned) us;
+    }
+}
+
+static void
+ide_irq_event(ide_t *ide, const char *event)
+{
+    ide_board_t *board = ide_drive_board(ide);
+
+    if (board)
+        pclog("IDEIRQ t=%" PRIu64 " ch=%i %s cmd=%02x st=%02x pending=%i irq=%i sel=%i nien=%i delay=%u\n",
+              (uint64_t) tsc, ide->channel, event, ide->command, ide->tf->atastat,
+              ide->irq_pending, ide->irqstat, ide->selected, !!(board->devctl & 2), ide_completion_delay_us);
+}
+
 static void
 ide_irq_do(ide_t *ide, int set, int log, int set_service)
 {
@@ -787,6 +818,8 @@ ide_irq_do(ide_t *ide, int set, int log, int set_service)
     ide_log("IDE %i: IRQ %s\n", ide->channel, set ? "raise" : "lower");
 #endif
 
+    if (ide_irq_trace && (set || ide->irqstat))
+        ide_irq_event(ide, set ? "raise" : "lower");
     ide->irqstat = set;
 
     if (set && set_service)
@@ -829,7 +862,9 @@ ide_irq(ide_t *ide, int set, int log)
             ide->irq_status  = ide->tf->atastat;
             ide->irq_pending = 1;
             ide->tf->atastat = (ide->irq_status & ~DRQ_STAT) | BSY_STAT;
-            timer_set_delay_u64(&ide->irq_timer, IDE_COMPLETION_DELAY_US * TIMER_USEC);
+            timer_set_delay_u64(&ide->irq_timer, ide_completion_delay_us * TIMER_USEC);
+            if (ide_irq_trace)
+                ide_irq_event(ide, "defer");
             return;
         }
 
@@ -3056,14 +3091,19 @@ ide_writeb(uint16_t addr, uint8_t val, void *priv)
                completion that is still being deferred untouched. */
             if ((ide->tf->atastat & (BSY_STAT | DRQ_STAT)) &&
                 ((val != WIN_SRST) || (ide->type != IDE_ATAPI)) &&
-                ((val != WIN_VERIFY) || (prev != WIN_IDENTIFY)))
+                ((val != WIN_VERIFY) || (prev != WIN_IDENTIFY))) {
+                if (ide_irq_trace)
+                    ide_irq_event(ide, "busy-drop");
                 break;
+            }
 
             if ((ide->type == IDE_NONE) || ((ide->type & IDE_SHADOW) && (val != WIN_DRIVE_DIAGNOSTICS)))
                 break;
 
             ide_irq_lower(ide);
             ide->command = val;
+            if (ide_irq_trace)
+                ide_irq_event(ide, "command");
 
             ide->tf->error = 0;
 
@@ -3604,6 +3644,8 @@ ide_readb(uint16_t addr, void *priv)
         /* For ATAPI: Bit 5 is DMA ready, but without overlapped or interlaved DMA, it is
                       DF (drive fault). */
         case 0x7: /* Status */
+            if (ide_irq_trace && ide->irqstat)
+                ide_irq_event(ide, "status");
             ide_irq(ide, 0, 0);
             ret = ide_status(ide, dev->ide[(ch ^ 1) & 1], ch);
             break;
@@ -4863,6 +4905,7 @@ ide_board_setup(const int board)
     int       c;
     int       d;
 
+    ide_irq_configure();
     ide_log("IDE: board %i: loading disks...\n", board);
     for (d = 0; d < 2; d++) {
         c = (board << 1) + d;
