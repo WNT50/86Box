@@ -193,6 +193,12 @@ static uint32_t wait_addr;
 static uint8_t  wait_bytes[256];
 static int      wait_len;
 static uint64_t emu_ms; /* emulated ms executed since startup */
+
+uint64_t
+automation_elapsed_ms(void)
+{
+    return emu_ms;
+}
 static char     timed_extra[256]; /* more fields for the reply that ends a timed command */
 
 static struct {

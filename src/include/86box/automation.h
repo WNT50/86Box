@@ -25,6 +25,7 @@ extern "C" {
 #endif
 
 #ifdef USE_AUTOMATION
+uint64_t automation_elapsed_ms(void);
 struct monitor_t;
 
 extern char automation_path[1024];       /* unix:<path>, tcp:[host:]port, or bare (see doc) */
