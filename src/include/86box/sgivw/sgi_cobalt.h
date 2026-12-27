@@ -13,6 +13,7 @@
  *          Copyright 2024 Dmitry Borisov
  */
 #pragma once
+#include <stdio.h>
 
 /* 100 MHz */
 #define VW_COBALT_CLOCK_FREQ    100000000
@@ -133,6 +134,11 @@ typedef struct co_t
         uint32_t   tlb[(0x4000 + 0x200) / 8];        /* 0x8000..0xC200 */
         uint32_t   c010;                             /* 0xC010 descriptor/base */
         uint32_t   reg_18800;                        /* 0x18800 context switch value */
+        FILE      *trace;
+        /* Doorbell FIFO. Entries name chains in guest RAM. */
+        uint32_t   fifo_page[64];
+        uint32_t   fifo_head, fifo_count, packet_us;
+        uint32_t   chain_count, chain_user, chain_desc;
         uint32_t   busy;                             /* packet in flight */
         uint32_t   pkt_page;                         /* page of the packet in flight */
         uint32_t   kick_pending;                     /* deferred doorbell while busy */
@@ -142,6 +148,7 @@ typedef struct co_t
         uint32_t   grm_tag_dst;                      /* 0x91AA0020 destination tag */
         uint32_t   grm_tag_src;                      /* 0x93CC0080 source tag */
         uint32_t   grm_mode;                         /* 0x80003020 mode */
+        uint32_t   grm_rop;                          /* 0x92CA9020 raster op */
         uint32_t   grm_src_mode;                     /* 0x91EA2040 source mode */
         uint32_t   grm_color0;                       /* 0x91CA1020 background color */
         uint32_t   grm_color1;                       /* 0x18E84020 foreground/solid color */

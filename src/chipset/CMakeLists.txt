@@ -127,6 +127,7 @@ add_library(chipset OBJECT
     sgivw/sgi_cobalt.c
     sgivw/sgi_cobalt_cpu.c
     sgivw/vid_sgi_cobalt.c
+    sgivw/vid_sgi_cobalt_grm.c
     sgivw/sgi_cobalt_mem.c
     sgivw/sgi_cobalt_core.c
     sgivw/sgi_lithium.c

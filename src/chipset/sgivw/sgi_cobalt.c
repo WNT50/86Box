@@ -52,6 +52,8 @@ cobalt_close(void *priv)
 {
     co_t *dev = (co_t *) priv;
 
+    if (dev->gfx.trace)
+        fclose(dev->gfx.trace);
     free(dev);
 }
 

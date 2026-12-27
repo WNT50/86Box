@@ -1,0 +1,824 @@
+/*
+ * 86Box    A hypervisor and IBM PC system emulator that specializes in
+ *          running old operating systems and software designed for IBM
+ *          PC systems and compatibles from 1981 through fairly recent
+ *          system designs based on the PCI bus.
+ *
+ *          This file is part of the 86Box distribution.
+ *
+ *          Cobalt GRM packet engine and software drawing emulation.
+ *
+ * Authors: Dmitry Borisov, <di.sean@protonmail.com>
+ *
+ *          Copyright 2024 Dmitry Borisov
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <86box/automation.h>
+#include <string.h>
+#include <86box/86box.h>
+#include <86box/device.h>
+#include <86box/chipset.h>
+#include <86box/io.h>
+#include <86box/mem.h>
+#include <86box/timer.h>
+#include "vid_sgi_cobalt_internal.h"
+
+/* ---- GRM packet parsing and drawing ---- */
+static uint32_t
+cobalt_gfx_slot_read32(co_t *dev, uint32_t slot)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram(dev, 0x80000000u + (slot << 5));
+
+    if (ram + 4 > (uint32_t) mem_ram_size())
+        return 0;
+    return mem_readl_phys(ram);
+}
+
+static void
+cobalt_gfx_slot_write32(co_t *dev, uint32_t slot, uint32_t val)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram(dev, 0x80000000u + (slot << 5));
+
+    if (ram + 4 <= (uint32_t) mem_ram_size())
+        mem_writel_phys(ram, val);
+}
+
+static uint32_t
+cobalt_gfx_slot_word(co_t *dev, uint32_t slot, uint32_t byte_off)
+{
+    uint32_t ram = cobalt_gfx_pkt_win_ram(dev, 0x80000000u + (slot << 5) + byte_off);
+
+    if (ram + 4 > (uint32_t) mem_ram_size())
+        return 0;
+    return mem_readl_phys(ram);
+}
+
+static uint32_t
+cobalt_gfx_payload_word(co_t *dev, uint32_t slot, uint32_t idx)
+{
+    return cobalt_gfx_slot_word(dev, slot + 1 + (idx >> 3), (idx & 7u) * 4u);
+}
+
+static void
+cobalt_gfx_tiled_pixel(co_t *dev, uint32_t pb, uint32_t wcols, uint32_t xb, uint32_t y, uint8_t col)
+{
+    uint32_t tile_idx = (y >> 7) * wcols + (xb >> 9);
+    uint32_t tlb_idx = pb + tile_idx;
+    uint32_t pfn, pa;
+
+    if (tlb_idx >= 4096u)
+        return;
+    pfn = dev->gfx.grm_tlb[tlb_idx] & 0xFFFFFFu;
+    if (!pfn)
+        return;
+    pa = (pfn << 12) + (y & 127u) * 512u + (xb & 511u);
+    if (pa + 1u <= (uint32_t) mem_ram_size())
+        mem_writeb_phys(pa, col);
+}
+
+static void
+cobalt_gfx_screen_pixel(co_t *dev, int x, int y, uint8_t col)
+{
+    uint32_t dw = dev->gfx.grm_desc[2];
+    uint32_t pb = dw ? (dw >> 21) : 16u;
+    uint32_t wcols = dw ? ((dw >> 14) & 0x7Fu) : 2u;
+
+    if (x < 0 || x >= 2048 || y < 0 || y >= 4096)
+        return;
+    if (!wcols || wcols > 32u)
+        wcols = 2u;
+    cobalt_gfx_tiled_pixel(dev, pb, wcols, (uint32_t) x, (uint32_t) y, col);
+}
+
+static float
+cobalt_gfx_as_float(uint32_t u)
+{
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static void
+cobalt_gfx_fill_quad(co_t *dev, const float *vx, const float *vy, uint8_t col)
+{
+    float minx = vx[0], maxx = vx[0], miny = vy[0], maxy = vy[0];
+    int x, y, x0, x1, y0, y1;
+    int i;
+
+    /* Only accept axis-aligned closed rectangle quads. */
+    if (vx[0] != vx[3] || vx[1] != vx[2] || vy[0] != vy[1] || vy[2] != vy[3])
+        return;
+
+    for (i = 1; i < 4; i++) {
+        if (vx[i] < minx) minx = vx[i];
+        if (vx[i] > maxx) maxx = vx[i];
+        if (vy[i] < miny) miny = vy[i];
+        if (vy[i] > maxy) maxy = vy[i];
+    }
+    if (minx > 4096.0f || maxx < -1024.0f || miny > 4096.0f || maxy < -1024.0f)
+        return;
+    x0 = (int) minx; if (x0 < 0) x0 = 0;
+    x1 = (int) maxx; if (x1 > 2048) x1 = 2048;
+    y0 = (int) miny; if (y0 < 0) y0 = 0;
+    y1 = (int) maxy; if (y1 > 4096) y1 = 4096;
+
+    for (y = y0; y < y1; y++)
+        for (x = x0; x < x1; x++)
+            cobalt_gfx_screen_pixel(dev, x, y, col);
+}
+
+/* Track GRM stream-loaded page table and descriptor words using strict
+   structural signatures (never writes guest memory). */
+static void
+cobalt_gfx_track_pages(co_t *dev, uint32_t slot, uint32_t desc)
+{
+    uint32_t nwords = ((desc >> 3) & 0x1FFu) * 8u;
+    uint32_t i = 0;
+
+    if (nwords > 4096u)
+        nwords = 4096u;
+
+    while (i < nwords) {
+        uint32_t w = cobalt_gfx_payload_word(dev, slot, i);
+
+        if ((w & 0xFF00FFFFu) == 0xD8000001u) {
+            uint32_t d = (w >> 16) & 0xFFu;
+            if (d > 0 && d < 64u && i + 1u < nwords) {
+                uint32_t val = cobalt_gfx_payload_word(dev, slot, i + 1u);
+                /* Descriptor words have page-base in bits 31:21; ignore all-zero junk. */
+                if (val)
+                    dev->gfx.grm_desc[d] = val;
+            }
+            i += 2u;
+            continue;
+        }
+
+        if (w >= 0xD0000000u && w < 0xD8000000u) {
+            uint32_t cnt = w & 0xFFFFu;
+            uint32_t idx0 = ((w >> 16) & 0x3FFFu) - 0x1000u;
+            if (cnt >= 1u && cnt <= 64u && i + cnt < nwords && idx0 < 4096u && idx0 + cnt <= 4096u) {
+                uint32_t k, ok = 1;
+                for (k = 0; k < cnt; k++) {
+                    uint32_t v = cobalt_gfx_payload_word(dev, slot, i + 1u + k);
+                    if (v < 0x100u || v >= 0x10000u) {
+                        ok = 0;
+                        break;
+                    }
+                }
+                if (ok) {
+                    for (k = 0; k < cnt; k++)
+                        dev->gfx.grm_tlb[idx0 + k] = cobalt_gfx_payload_word(dev, slot, i + 1u + k);
+                    i += cnt + 1u;
+                    continue;
+                }
+            }
+        }
+        i++;
+    }
+}
+
+/* Return the 64 KB tile geometry (pb, wcols) of a GRM surface tag.  Only
+   code=2 (64 KB page) surfaces are handled by the 2D software paths. */
+static int
+cobalt_gfx_surf_geom(co_t *dev, uint32_t tag, uint32_t *pb, uint32_t *wcols)
+{
+    uint32_t descid = (tag >> 19) & 0x3Fu;
+    uint32_t dw;
+
+    if (!descid)
+        descid = 2u;
+    dw = dev->gfx.grm_desc[descid];
+    if (dw && ((dw >> 10) & 7u) == 2u) {
+        *pb = dw >> 21;
+        *wcols = (dw >> 14) & 0x7Fu;
+        if (!*wcols || *wcols > 32u)
+            return 0;
+        return 1;
+    }
+    if (descid == 2u) {
+        *pb = dw ? (dw >> 21) : 16u;
+        *wcols = dw ? ((dw >> 14) & 0x7Fu) : 2u;
+        if (!*wcols || *wcols > 32u)
+            *wcols = 2u;
+        return 1;
+    }
+    return 0;
+}
+
+static int
+cobalt_gfx_surf_read(co_t *dev, uint32_t pb, uint32_t wcols, int x, int y, uint8_t *out)
+{
+    uint32_t tlb_idx, pfn, pa;
+
+    if (x < 0 || y < 0 || x >= (int) (wcols * 512u) || y >= 2048)
+        return 0;
+    tlb_idx = pb + (uint32_t) (y >> 7) * wcols + (uint32_t) (x >> 9);
+    if (tlb_idx >= 4096u)
+        return 0;
+    pfn = dev->gfx.grm_tlb[tlb_idx] & 0xFFFFFFu;
+    if (!pfn)
+        return 0;
+    pa = (pfn << 12) + (uint32_t) (y & 127) * 512u + (uint32_t) (x & 511);
+    if ((uint64_t) pa >= (uint64_t) mem_ram_size())
+        return 0;
+    *out = mem_readb_phys(pa);
+    return 1;
+}
+
+static void
+cobalt_gfx_surf_write(co_t *dev, uint32_t pb, uint32_t wcols, int x, int y, uint8_t col)
+{
+    if (x < 0 || y < 0 || x >= (int) (wcols * 512u) || y >= 2048)
+        return;
+    cobalt_gfx_tiled_pixel(dev, pb, wcols, (uint32_t) x, (uint32_t) y, col);
+}
+
+/* DescId 9 is the driver's mapped linear DMA buffer.  In the captured
+   0x0B280000 descriptor, code=0, bit 19 marks the special mapping, the
+   bits 20:14 field is 32 four-kilobyte pages, and pb=89.  Captured span
+   coordinates linearize as byte_offset = y * 2048 + x. */
+static void
+cobalt_gfx_linear_write(co_t *dev, uint32_t tag, uint32_t offset, uint8_t col)
+{
+    uint32_t descid = (tag >> 19) & 0x3Fu;
+    uint32_t dw, pb, pages, tlb_idx, pfn;
+    uint64_t pa;
+
+    if (descid != 9u)
+        return;
+    dw = dev->gfx.grm_desc[descid];
+    if (!dw || ((dw >> 10) & 7u) != 0u || !(dw & 0x00080000u))
+        return;
+
+    pb = dw >> 21;
+    pages = (dw >> 14) & 0x7Fu;
+    if (!pages || (uint64_t) offset >= (uint64_t) pages * 4096u)
+        return;
+
+    tlb_idx = pb + (offset >> 12);
+    if (tlb_idx >= 4096u)
+        return;
+    pfn = dev->gfx.grm_tlb[tlb_idx] & 0xFFFFFFu;
+    if (!pfn)
+        return;
+
+    pa = ((uint64_t) pfn << 12) + (offset & 0xFFFu);
+    if (pa < (uint64_t) mem_ram_size())
+        mem_writeb_phys((uint32_t) pa, col);
+}
+
+static int
+cobalt_gfx_f2i(uint32_t u)
+{
+    float f = cobalt_gfx_as_float(u);
+    return (int) (f >= 0.0f ? f + 0.5f : f - 0.5f);
+}
+
+/* Emit a 4-vertex 0x18A33068 blit quad.  SGCODD stores each vertex as
+   (dstX, dstY, srcX, srcY); vertices are ordered TL, TR, BL, BR. */
+static void
+cobalt_gfx_exec_quad68(co_t *dev)
+{
+    uint32_t pb_d, wc_d, pb_s, wc_s;
+    int dx[4], dy[4], sx[4], sy[4];
+    int w, h, row, col;
+
+    if (dev->gfx.grm_src_mode == 0x62000000u) {
+        int reverse_y, reverse_x;
+        uint64_t pixels;
+
+        /* Only the default ROP state is treated as a direct copy.  The
+           driver's 0x60000000 and other encoded logic operations are not
+           equivalent to SRCCOPY and remain unsupported until their truth
+           table is verified.  Likewise, limit this path to the captured
+           non-overlap control word. */
+        if (dev->gfx.grm_rop != 0u || dev->gfx.grm_draw_cmd != 0x80000000u)
+            return;
+        if ((dev->gfx.grm_mode & 0x00FFFFFFu) != 0x000C0000u)
+            return;
+
+        for (row = 0; row < 4; row++) {
+            dx[row] = cobalt_gfx_f2i(dev->gfx.grm_qu[row][0]);
+            dy[row] = cobalt_gfx_f2i(dev->gfx.grm_qu[row][1]);
+            sx[row] = cobalt_gfx_f2i(dev->gfx.grm_qu[row][2]);
+            sy[row] = cobalt_gfx_f2i(dev->gfx.grm_qu[row][3]);
+        }
+
+        /* Reject non-rectangular, scaled, flipped, or fractional geometry until
+           a corresponding command sample establishes its raster rules. */
+        if (dy[0] != dy[1] || dy[2] != dy[3] || dx[0] != dx[2] || dx[1] != dx[3] ||
+            sy[0] != sy[1] || sy[2] != sy[3] || sx[0] != sx[2] || sx[1] != sx[3])
+            return;
+        w = dx[1] - dx[0];
+        h = dy[2] - dy[0];
+        if (w <= 0 || h <= 0 || sx[1] - sx[0] != w || sy[2] - sy[0] != h)
+            return;
+        pixels = (uint64_t) (uint32_t) w * (uint32_t) h;
+        if (w > 4096 || h > 2048 || pixels > 4u * 1024u * 1024u)
+            return;
+
+        if (!cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_dst, &pb_d, &wc_d) ||
+            !cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_src, &pb_s, &wc_s))
+            return;
+
+        reverse_y = pb_d == pb_s && wc_d == wc_s && dy[0] > sy[0] && dy[0] < sy[0] + h;
+        reverse_x = pb_d == pb_s && wc_d == wc_s && dy[0] == sy[0] &&
+                    dx[0] > sx[0] && dx[0] < sx[0] + w;
+        for (row = 0; row < h; row++) {
+            int y = reverse_y ? h - 1 - row : row;
+            for (col = 0; col < w; col++) {
+                int x = reverse_x ? w - 1 - col : col;
+                uint8_t pixel;
+
+                if (cobalt_gfx_surf_read(dev, pb_s, wc_s, sx[0] + x, sy[0] + y, &pixel))
+                    cobalt_gfx_surf_write(dev, pb_d, wc_d, dx[0] + x, dy[0] + y, pixel);
+            }
+        }
+        return;
+    }
+
+    if (dev->gfx.grm_src_mode != 0x66000000u)
+        return;
+
+    {
+        int ox = (int) (dev->gfx.grm_origin & 0xFFFFu);
+        int oy = (int) ((dev->gfx.grm_origin >> 16) & 0xFFFFu);
+        int dx0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][0]) + ox;
+        int dy0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][1]) + oy;
+        int dx1 = cobalt_gfx_f2i(dev->gfx.grm_qu[1][0]) + ox;
+        int dy2 = cobalt_gfx_f2i(dev->gfx.grm_qu[2][1]) + oy;
+        int sx0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][2]);
+        int sy0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][3]);
+        uint8_t glyph_color = (uint8_t) ((dev->gfx.grm_color1 >> 8) & 0xFFu);
+
+        w = dx1 - dx0;
+        h = dy2 - dy0;
+        if (w <= 0 || h <= 0 || w > 256 || h > 256)
+            return;
+
+        if (!cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_dst, &pb_d, &wc_d))
+            return;
+        if (!cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_src, &pb_s, &wc_s)) {
+            pb_s = pb_d;
+            wc_s = wc_d;
+        }
+
+        /* Glyph-cache pixels are non-zero on strokes and zero on background;
+           draw only strokes using color 1's index field (bits 15:8). */
+        for (row = 0; row < h; row++)
+            for (col = 0; col < w; col++) {
+                uint8_t v = 0;
+                if (cobalt_gfx_surf_read(dev, pb_s, wc_s, sx0 + col, sy0 + row, &v) && v)
+                    cobalt_gfx_surf_write(dev, pb_d, wc_d, dx0 + col, dy0 + row, glyph_color);
+            }
+    }
+}
+
+/* Transfer one captured 0x20008000 span from a tiled GRM surface into the
+   descid-9 linear DMA buffer.  The driver encodes a flat byte offset in
+   2048-byte coordinate rows and emits 1:1 horizontal source spans. */
+static void
+cobalt_gfx_exec_dma68(co_t *dev)
+{
+    uint32_t pb_s, wc_s;
+    int dst_x0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][0]);
+    int dst_y0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][1]);
+    int src_x0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][2]);
+    int src_y0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][3]);
+    int dst_x1 = cobalt_gfx_f2i(dev->gfx.grm_qu[1][0]);
+    int dst_y1 = cobalt_gfx_f2i(dev->gfx.grm_qu[1][1]);
+    int src_x1 = cobalt_gfx_f2i(dev->gfx.grm_qu[1][2]);
+    int src_y1 = cobalt_gfx_f2i(dev->gfx.grm_qu[1][3]);
+    int64_t width64, src_width64;
+    uint64_t dst_offset;
+    int width, i;
+
+    if (dst_y0 < 0 || dst_y0 != dst_y1 || dst_x0 < 0 || dst_x0 >= 2048 ||
+        src_y0 != src_y1 || dst_x1 <= dst_x0 || src_x1 <= src_x0)
+        return;
+    width64 = (int64_t) dst_x1 - dst_x0;
+    src_width64 = (int64_t) src_x1 - src_x0;
+    if (width64 > 4096 || src_width64 != width64)
+        return;
+    width = (int) width64;
+    dst_offset = (uint64_t) (uint32_t) dst_y0 * 2048u + (uint32_t) dst_x0;
+    if (dst_offset + (uint64_t) width > (uint64_t) UINT32_MAX + 1u)
+        return;
+    if (!cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_src, &pb_s, &wc_s))
+        return;
+
+    for (i = 0; i < width; i++) {
+        uint8_t pixel;
+
+        if (cobalt_gfx_surf_read(dev, pb_s, wc_s, src_x0 + i, src_y0, &pixel))
+            cobalt_gfx_linear_write(dev, dev->gfx.grm_tag_dst, (uint32_t) (dst_offset + (uint32_t) i), pixel);
+    }
+}
+
+static void
+cobalt_gfx_exec_seg60(co_t *dev)
+{
+    uint32_t pb_d, wc_d, w, i;
+    int ox = (int) (dev->gfx.grm_origin & 0xFFFFu);
+    int oy = (int) ((dev->gfx.grm_origin >> 16) & 0xFFFFu);
+    int x0 = (int) (dev->gfx.grm_vx[0] >= 0.0f ? dev->gfx.grm_vx[0] + 0.5f : dev->gfx.grm_vx[0] - 0.5f) + ox;
+    int y0 = (int) (dev->gfx.grm_vy[0] >= 0.0f ? dev->gfx.grm_vy[0] + 0.5f : dev->gfx.grm_vy[0] - 0.5f) + oy;
+    int x1 = (int) (dev->gfx.grm_vx[1] >= 0.0f ? dev->gfx.grm_vx[1] + 0.5f : dev->gfx.grm_vx[1] - 0.5f) + ox;
+    int y1 = (int) (dev->gfx.grm_vy[1] >= 0.0f ? dev->gfx.grm_vy[1] + 0.5f : dev->gfx.grm_vy[1] - 0.5f) + oy;
+    int xa, xb;
+
+    if (y0 != y1 || !cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_dst, &pb_d, &wc_d))
+        return;
+    xa = (x0 < x1) ? x0 : x1;
+    xb = (x0 < x1) ? x1 : x0;
+    w = (uint32_t) (xb - xa);
+    if (!w || w > 32u || (dev->gfx.grm_mask_ctl & 0xFFFFFF00u) != 0x00001F00u ||
+        (dev->gfx.grm_mask_ctl & 0xFFu) != 0u)
+        return;
+
+    /* Captured text and stipple spans all use a zero source bit offset.  The
+       low control byte changes how the mask is aligned; until that transform
+       is verified, reject non-zero offsets instead of drawing shifted pixels. */
+    /* SGCODD uses mode 0x2000 as transparent 1bpp text (bit=1 in color1,
+       bit=0 left untouched), and other 0xA000-style modes write both bits
+       with color0 on mask=1 and color1 on mask=0. */
+    if (dev->gfx.grm_mode == 0x2000u) {
+        for (i = 0; i < w; i++)
+            if ((dev->gfx.grm_mask >> i) & 1u)
+                cobalt_gfx_surf_write(dev, pb_d, wc_d, xa + (int) i, y0, (uint8_t) (dev->gfx.grm_color1 & 0xFFu));
+    } else {
+        for (i = 0; i < w; i++) {
+            uint8_t col = ((dev->gfx.grm_mask >> i) & 1u) ?
+                          (uint8_t) (dev->gfx.grm_color0 & 0xFFu) : (uint8_t) (dev->gfx.grm_color1 & 0xFFu);
+            cobalt_gfx_surf_write(dev, pb_d, wc_d, xa + (int) i, y0, col);
+        }
+    }
+}
+
+/* Sequential 2D GRM interpreter for freshly dispatched user packets.  Only
+   recognized opcodes from an explicit table are decoded; on any unknown word
+   the packet is left unparsed rather than risking misaligned fake commands.
+   Surface, color, mask and origin state persists across packets. */
+static void
+cobalt_gfx_exec_user(co_t *dev, uint32_t slot, uint32_t desc)
+{
+    uint32_t nwords = ((desc >> 3) & 0x1FFu) * 8u;
+    uint32_t i = 0;
+
+    if (nwords > 4096u)
+        nwords = 4096u;
+
+    while (i < nwords) {
+        uint32_t w = cobalt_gfx_payload_word(dev, slot, i);
+        uint32_t np = 0xFFFFFFFFu;
+
+        if (w == 0u) {
+            i++;
+            continue;
+        }
+        if ((w & 0xFF00FFFFu) == 0xD8000001u)
+            np = 1u;
+        else if (w >= 0xD0000000u && w < 0xD8000000u) {
+            uint32_t cnt = w & 0xFFFFu;
+            if (cnt >= 1u && cnt <= 64u && i + cnt < nwords)
+                np = cnt;
+        } else switch (w) {
+            case 0x97000040u: np = 2u; break; /* link header */
+            case 0x98804000u: np = 0u; break;
+            case 0x91AA0020u:
+            case 0x80003020u:
+            case 0x9845B020u:
+            case 0x18002020u:
+            case 0x04640020u: np = 1u; break;
+            case 0x91CA1020u:
+            case 0x92CA9020u: np = 1u; break;
+            case 0x924A5040u:
+            case 0x91EA2040u:
+            case 0x04230040u:
+            case 0x04A42040u:
+            case 0x84E44040u: np = 2u; break;
+            case 0x93CC0080u: np = 4u; break;
+            case 0x99CE00A0u: np = 5u; break;
+            case 0x18E84020u: np = 1u; break;
+            case 0x04841020u: np = 1u; break;
+            /* 0x98250160 spans 12 parameter dwords (type word, up to 10 clip
+               slots with count+skip=10, and a zero terminator), followed by
+               0x9845B020.  Unused clip slots hold stale buffer data. */
+            case 0x98250160u: np = 12u; break;
+            case 0x18A33060u: np = 2u; break;
+            case 0x18A33068u: np = 4u; break;
+            default: break;
+        }
+
+        if (np == 0xFFFFFFFFu || i + np >= nwords) {
+            cobalt_gfx_trace(dev, 'X', slot, w, i);
+            break;
+        }
+
+        if (w == 0x99CE00A0u) {
+            uint32_t p[5], dw, pb, wcols, y0, c0, y1, c1, c, y, lane;
+
+            for (lane = 0; lane < 5u; lane++)
+                p[lane] = cobalt_gfx_payload_word(dev, slot, i + 1u + lane);
+            dev->gfx.grm_solid_active = 0;
+            dev->gfx.grm_nverts = 0;
+            dev->gfx.grm_nqverts = 0;
+
+            dw = (p[0] < 64u) ? dev->gfx.grm_desc[p[0]] : 0;
+            if (dw) {
+                pb = dw >> 21;
+                wcols = (dw >> 14) & 0x7Fu;
+                y0 = (p[3] >> 16) & 0xFFFFu;
+                c0 = p[3] & 0xFFFFu;
+                y1 = (p[4] >> 16) & 0xFFFFu;
+                c1 = p[4] & 0xFFFFu;
+                if (wcols && wcols <= 32u && y0 <= y1 && c0 <= c1 &&
+                    (y1 - y0) < 4096u && (c1 - c0) < 256u && y1 < 4096u) {
+                    for (c = c0; c <= c1; c++) {
+                        uint32_t xb0 = c * 32u;
+                        for (lane = 0; lane < 32u; lane++) {
+                            if (!((p[1] >> lane) & 1u))
+                                continue;
+                            for (y = y0; y <= y1; y++)
+                                cobalt_gfx_tiled_pixel(dev, pb, wcols, xb0 + lane, y, (uint8_t) (p[2] & 0xFFu));
+                        }
+                    }
+                }
+            }
+        } else if (w == 0x91AA0020u) {
+            dev->gfx.grm_tag_dst = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x93CC0080u) {
+            dev->gfx.grm_tag_src = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x80003020u) {
+            dev->gfx.grm_mode = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x91EA2040u) {
+            dev->gfx.grm_src_mode = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x92CA9020u) {
+            dev->gfx.grm_rop = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x91CA1020u) {
+            dev->gfx.grm_color0 = cobalt_gfx_payload_word(dev, slot, i + 1u) & 0xFFu;
+            dev->gfx.grm_solid_active = 0;
+            dev->gfx.grm_nverts = 0;
+        } else if (w == 0x18E84020u) {
+            dev->gfx.grm_color1 = cobalt_gfx_payload_word(dev, slot, i + 1u);
+            dev->gfx.grm_solid_active = 1;
+            dev->gfx.grm_nverts = 0;
+        } else if (w == 0x18002020u) {
+            dev->gfx.grm_draw_cmd = cobalt_gfx_payload_word(dev, slot, i + 1u);
+            dev->gfx.grm_nverts = 0;
+            dev->gfx.grm_nqverts = 0;
+        } else if (w == 0x04841020u) {
+            dev->gfx.grm_mask = cobalt_gfx_payload_word(dev, slot, i + 1u);
+            dev->gfx.grm_solid_active = 0;
+            dev->gfx.grm_nverts = 0;
+        } else if (w == 0x04640020u) {
+            dev->gfx.grm_mask_ctl = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x9845B020u) {
+            dev->gfx.grm_origin = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x18A33060u) {
+            if (dev->gfx.grm_draw_cmd == 0x20008000u) {
+                if (dev->gfx.grm_nverts < 4u) {
+                    dev->gfx.grm_vx[dev->gfx.grm_nverts] = cobalt_gfx_as_float(cobalt_gfx_payload_word(dev, slot, i + 1u));
+                    dev->gfx.grm_vy[dev->gfx.grm_nverts] = cobalt_gfx_as_float(cobalt_gfx_payload_word(dev, slot, i + 2u));
+                    dev->gfx.grm_nverts++;
+                }
+                if (dev->gfx.grm_nverts == 2u) {
+                    cobalt_gfx_exec_seg60(dev);
+                    dev->gfx.grm_nverts = 0;
+                }
+            } else if (dev->gfx.grm_solid_active) {
+                if (dev->gfx.grm_nverts < 4u) {
+                    dev->gfx.grm_vx[dev->gfx.grm_nverts] = cobalt_gfx_as_float(cobalt_gfx_payload_word(dev, slot, i + 1u));
+                    dev->gfx.grm_vy[dev->gfx.grm_nverts] = cobalt_gfx_as_float(cobalt_gfx_payload_word(dev, slot, i + 2u));
+                    dev->gfx.grm_nverts++;
+                    if (dev->gfx.grm_nverts == 4u) {
+                        cobalt_gfx_fill_quad(dev, dev->gfx.grm_vx, dev->gfx.grm_vy, (uint8_t) (dev->gfx.grm_color1 & 0xFFu));
+                        dev->gfx.grm_nverts = 0;
+                    }
+                }
+            }
+        } else if (w == 0x18A33068u) {
+            uint32_t lane;
+            uint32_t dst_id = (dev->gfx.grm_tag_dst >> 19) & 0x3Fu;
+            uint32_t dst_desc = (dst_id < 64u) ? dev->gfx.grm_desc[dst_id] : 0;
+            int dma_span = dev->gfx.grm_draw_cmd == 0x20008000u &&
+                           dev->gfx.grm_src_mode == 0x62000000u && dst_id == 9u && dst_desc &&
+                           ((dst_desc >> 10) & 7u) == 0u && (dst_desc & 0x00080000u);
+
+            dev->gfx.grm_solid_active = 0;
+            if (dma_span) {
+                if (dev->gfx.grm_nqverts < 2u) {
+                    for (lane = 0; lane < 4u; lane++)
+                        dev->gfx.grm_qu[dev->gfx.grm_nqverts][lane] = cobalt_gfx_payload_word(dev, slot, i + 1u + lane);
+                    dev->gfx.grm_nqverts++;
+                    if (dev->gfx.grm_nqverts == 2u) {
+                        cobalt_gfx_exec_dma68(dev);
+                        dev->gfx.grm_nqverts = 0;
+                    }
+                }
+            } else if (dev->gfx.grm_nqverts < 4u) {
+                for (lane = 0; lane < 4u; lane++)
+                    dev->gfx.grm_qu[dev->gfx.grm_nqverts][lane] = cobalt_gfx_payload_word(dev, slot, i + 1u + lane);
+                dev->gfx.grm_nqverts++;
+                if (dev->gfx.grm_nqverts == 4u) {
+                    cobalt_gfx_exec_quad68(dev);
+                    dev->gfx.grm_nqverts = 0;
+                }
+            }
+        }
+
+        i += np + 1u;
+    }
+}
+
+/* Little-endian trace on x86 hosts. U/S records include padded user words.
+   The timer scale is cycles per microsecond in 32.32 fixed point. */
+void
+cobalt_gfx_trace(co_t *dev, char kind, uint32_t slot, uint32_t value, uint32_t seq)
+{
+    FILE *out = dev->gfx.trace;
+    if (!out)
+        return;
+
+    uint64_t ms = 0;
+#ifdef USE_AUTOMATION
+    ms = automation_elapsed_ms();
+#endif
+    uint64_t clock[3] = { ms, tsc, TIMER_USEC };
+    uint32_t header[5] = { (uint32_t) kind, slot, value, seq, dev->gfx.ctrl[CO_GFX_REG_EVENT] };
+    fwrite(clock, sizeof(clock), 1, out);
+    fwrite(header, sizeof(header), 1, out);
+    if (kind == 'U' || kind == 'S') {
+        uint32_t words = ((value >> 3) & 0x1ffu) * 8u;
+        for (uint32_t i = 0; i < words; i++) {
+            uint32_t w = cobalt_gfx_payload_word(dev, slot, i);
+            fwrite(&w, sizeof(w), 1, out);
+        }
+    }
+}
+
+/* ---- Packet completion and scheduling ---- */
+
+#define CO_FIFO_SIZE(d) (sizeof((d)->gfx.fifo_page) / sizeof((d)->gfx.fifo_page[0]))
+
+/* Keep one completion visible until EVENT is cleared. Do not snapshot the
+   payload here: the driver owns its slot until pending is cleared. */
+void
+cobalt_gfx_fifo_run(co_t *dev)
+{
+    if (dev->gfx.busy || (dev->gfx.ctrl[CO_GFX_REG_EVENT] & CO_GFX_EVENT_IRQ_BITS))
+        return;
+
+    if (!dev->gfx.fifo_count)
+        return;
+
+    dev->gfx.pkt_page = dev->gfx.fifo_page[dev->gfx.fifo_head];
+    dev->gfx.fifo_head = (dev->gfx.fifo_head + 1) % CO_FIFO_SIZE(dev);
+    dev->gfx.fifo_count--;
+    dev->gfx.busy = 1;
+    cobalt_gfx_trace(dev, 'D', dev->gfx.pkt_page, dev->gfx.fifo_count, 0);
+    timer_set_delay_u64(&dev->gfx.complete_timer, TIMER_USEC * (20 + dev->gfx.packet_us));
+}
+
+void
+cobalt_gfx_complete(void *priv)
+{
+    co_t *dev = priv;
+    uint32_t slot = dev->gfx.pkt_page;
+    uint32_t last_user = dev->gfx.chain_user;
+    uint32_t last_desc = dev->gfx.chain_desc;
+    uint32_t count = dev->gfx.chain_count;
+
+    cobalt_gfx_trace(dev, count ? 'P' : 'T', slot, dev->gfx.kick_pending, count);
+    for (;;) {
+        uint32_t desc = cobalt_gfx_slot_read32(dev, slot);
+        uint32_t next;
+
+        if (!(desc & 1) || slot == 0 || slot >= 0x80000)
+            break;
+
+        next = desc >> 12;
+        /* User GRM packet descriptors carry a shadow copy of the pending word
+           at +8; context-chain link nodes do not.  Only user packet progress
+           updates the engine progress shadow (0x185C8). */
+        if (cobalt_gfx_slot_word(dev, slot, 8) == (desc | 1u))
+            last_user = slot;
+
+        cobalt_gfx_track_pages(dev, slot, desc);
+        if (cobalt_gfx_slot_word(dev, slot, 8) == (desc | 1u)) {
+            uint32_t seq = cobalt_gfx_slot_word(dev, slot, 12);
+            if (dev->gfx.last_draw_seq == 0xFFFFFFFFu ||
+                (int32_t) (seq - dev->gfx.last_draw_seq) > 0) {
+                cobalt_gfx_trace(dev, 'U', slot, desc, seq);
+                dev->gfx.last_draw_seq = seq;
+                cobalt_gfx_exec_user(dev, slot, desc);
+            } else
+                cobalt_gfx_trace(dev, 'S', slot, desc, seq);
+        } else {
+            cobalt_gfx_trace(dev, 'L', slot, desc, 0);
+        }
+
+        last_desc = desc;
+
+        /* Clear the pending bit in the in-memory descriptor; SGCOMP spins on it. */
+        cobalt_gfx_slot_write32(dev, slot, desc & ~1u);
+        cobalt_gfx_trace(dev, 'C', slot, desc, count);
+        count++;
+
+        cobalt_gfx_log("CO: GFX chain slot=%05X desc=%08X next=%05X\n",
+                       slot, desc, next);
+
+        if (next == slot || next == 0 || next >= 0x80000)
+            break;
+
+        slot = next;
+        /* A fence ends this dispatch even when the next descriptor is
+           already pending. SGCOMP re-links it via the context head after
+           the interrupt. Consuming it now merges two serial completions. */
+        if (desc & 2u) {
+            if (dev->gfx.trace && (cobalt_gfx_slot_read32(dev, slot) & 1))
+                cobalt_gfx_trace(dev, 'W', slot, desc, count);
+            break;
+        }
+        if (dev->gfx.packet_us || count >= 512) {
+            if (cobalt_gfx_slot_read32(dev, slot) & 1) {
+                dev->gfx.pkt_page = slot;
+                if (dev->gfx.packet_us) {
+                    dev->gfx.chain_count = count;
+                    dev->gfx.chain_user = last_user;
+                    dev->gfx.chain_desc = last_desc;
+                }
+                timer_set_delay_u64(&dev->gfx.complete_timer,
+                                    TIMER_USEC * (dev->gfx.packet_us ? dev->gfx.packet_us : 20));
+                return;
+            }
+            break;
+        }
+    }
+
+    dev->gfx.chain_count = dev->gfx.chain_user = dev->gfx.chain_desc = 0;
+
+    dev->gfx.busy = 0;
+    dev->gfx.pkt_page = slot;
+    dev->gfx.ctrl[CO_GFX_REG_PKT] = (slot << 12) | 0x400;
+
+    if (dev->gfx.kick_pending) {
+        dev->gfx.kick_pending = 0;
+        if (count == 0) {
+            cobalt_gfx_start(dev, slot);
+            return;
+        }
+    }
+
+    if (!count) {
+        cobalt_gfx_fifo_run(dev);
+        return;
+    }
+
+    /* When user work ran, point 0x185C8 at the last user descriptor so the DPC
+       records its sequence word (+0xC) and resets the idle counter; otherwise
+       leave 0x185C8 at zero so the DPC counts an idle completion. */
+    dev->gfx.shadow[0] = 0;
+    dev->gfx.shadow[2] = last_user ? (last_user << 12) : 0;
+    /* Fence descriptors (bit 1 set, e.g. flags 3 or 7 from _DrvSynchronize) wake
+       the 0x8 completion event (RNode+0x560), which the DPC signals only when
+       interrupt status bit 0x40000000 is present. */
+    dev->gfx.ctrl[CO_GFX_REG_EVENT] |= (last_desc & 2u) ? 0x60000000 : 0x20000000;
+
+    cobalt_gfx_trace(dev, 'I', last_user, last_desc, count);
+    ioapic_intin_irq(VW_CO_APIC_RE, 1, 1);
+}
+
+void
+cobalt_gfx_start(co_t *dev, uint32_t page)
+{
+    cobalt_gfx_trace(dev, dev->gfx.busy ? 'B' : 'K', page, dev->gfx.pkt_page, 0);
+    if (dev->gfx.packet_us) {
+        /* Capacity is a host-side bound, not a measured Cobalt property.
+           Never overwrite an older doorbell on overflow. */
+        if (dev->gfx.fifo_count == CO_FIFO_SIZE(dev)) {
+            cobalt_gfx_trace(dev, 'O', page, dev->gfx.fifo_count, 0);
+            return;
+        }
+        dev->gfx.fifo_page[(dev->gfx.fifo_head + dev->gfx.fifo_count) % CO_FIFO_SIZE(dev)] = page & 0x7ffffu;
+        dev->gfx.fifo_count++;
+        cobalt_gfx_trace(dev, 'Q', page, dev->gfx.fifo_count, 0);
+        cobalt_gfx_fifo_run(dev);
+        return;
+    }
+    if (dev->gfx.busy) {
+        dev->gfx.kick_pending = 1;
+        cobalt_gfx_log("CO: GFX start deferred, page=%05X still busy\n", dev->gfx.pkt_page);
+        return;
+    }
+
+    dev->gfx.busy = 1;
+    dev->gfx.pkt_page = page & 0x7FFFF;
+    dev->gfx.ctrl[CO_GFX_REG_EVENT] &= ~CO_GFX_EVENT_IRQ_BITS;
+
+    cobalt_gfx_log("CO: GFX start: page=%05X ctrl=%08X\n",
+                   dev->gfx.pkt_page, dev->gfx.ctrl[CO_GFX_REG_PKT]);
+
+    timer_set_delay_u64(&dev->gfx.complete_timer, TIMER_USEC * 20);
+}
