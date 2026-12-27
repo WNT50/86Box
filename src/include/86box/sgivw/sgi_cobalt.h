@@ -156,6 +156,8 @@ typedef struct co_t
         uint32_t   grm_mask;                         /* 0x04841020 32-bit pixel mask */
         uint32_t   grm_mask_ctl;                     /* 0x04640020 mask control */
         uint32_t   grm_origin;                       /* 0x9845B020 (y<<16 | x) origin */
+        uint32_t   grm_clip_min, grm_clip_max;       /* 0x98250160 inclusive destination bounds */
+        uint8_t    grm_clip_enabled;
         uint32_t   grm_draw_cmd;                     /* 0x18002020 primitive control */
         uint32_t   grm_solid_active;                 /* solid quad state from 0x18E84020 */
         uint32_t   grm_nverts;                       /* collected 0x18A33060 vertices */

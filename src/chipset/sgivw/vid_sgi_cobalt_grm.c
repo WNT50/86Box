@@ -77,6 +77,19 @@ cobalt_gfx_tiled_pixel(co_t *dev, uint32_t pb, uint32_t wcols, uint32_t xb, uint
         mem_writeb_phys(pa, col);
 }
 
+/* SGCODD packs absolute destination coordinates and subtracts one
+   from the exclusive right/bottom edges before emitting the clip. */
+static int
+cobalt_gfx_clipped(const co_t *dev, int x, int y)
+{
+    if (!dev->gfx.grm_clip_enabled)
+        return 0;
+    uint32_t lo = dev->gfx.grm_clip_min;
+    uint32_t hi = dev->gfx.grm_clip_max;
+    return x < (int) (lo & 0xffffu) || x > (int) (hi & 0xffffu) ||
+           y < (int) (lo >> 16) || y > (int) (hi >> 16);
+}
+
 static void
 cobalt_gfx_screen_pixel(co_t *dev, int x, int y, uint8_t col)
 {
@@ -84,7 +97,7 @@ cobalt_gfx_screen_pixel(co_t *dev, int x, int y, uint8_t col)
     uint32_t pb = dw ? (dw >> 21) : 16u;
     uint32_t wcols = dw ? ((dw >> 14) & 0x7Fu) : 2u;
 
-    if (x < 0 || x >= 2048 || y < 0 || y >= 4096)
+    if (x < 0 || x >= 2048 || y < 0 || y >= 4096 || cobalt_gfx_clipped(dev, x, y))
         return;
     if (!wcols || wcols > 32u)
         wcols = 2u;
@@ -200,7 +213,7 @@ cobalt_gfx_surf_read(co_t *dev, uint32_t pb, uint32_t wcols, int x, int y, uint8
 static void
 cobalt_gfx_surf_write(co_t *dev, uint32_t pb, uint32_t wcols, int x, int y, uint8_t col)
 {
-    if (x < 0 || y < 0 || x >= (int) (wcols * 512u) || y >= 2048)
+    if (x < 0 || y < 0 || x >= (int) (wcols * 512u) || y >= 2048 || cobalt_gfx_clipped(dev, x, y))
         return;
     cobalt_gfx_tiled_pixel(dev, pb, wcols, (uint32_t) x, (uint32_t) y, col);
 }
@@ -218,6 +231,7 @@ cobalt_gfx_blit_pixel(co_t *dev, uint32_t pb, uint32_t wc, int x, int y, uint8_t
             return;
         switch (dev->gfx.grm_rop) {
             case 0x10000000u: src &= dst; break;
+            case 0x40000000u: src = (uint8_t) (~src & dst); break; /* R2_MASKNOTPEN */
             case 0x60000000u: src ^= dst; break;
             case 0x70000000u: src |= dst; break;
             case 0xA0000000u: src = (uint8_t) ~dst; break; /* R2_NOT */
@@ -485,22 +499,22 @@ cobalt_gfx_exec_seg60(co_t *dev)
     xa = (x0 < x1) ? x0 : x1;
     xb = (x0 < x1) ? x1 : x0;
     w = (uint32_t) (xb - xa);
-    if (!w || w > 32u || (dev->gfx.grm_mask_ctl & 0xFFFFFF00u) != 0x00001F00u ||
-        (dev->gfx.grm_mask_ctl & 0xFFu) != 0u)
+    /* _vXfer1bpp reverses each source byte and either pre-shifts the
+       mask or supplies (source X & 7) in the control word. */
+    uint32_t offset = dev->gfx.grm_mask_ctl & 7u;
+    if (!w || w > 32u - offset || (dev->gfx.grm_mask_ctl & ~7u) != 0x1F00u)
         return;
 
-    /* Captured text and stipple spans all use a zero source bit offset.  The
-       low control byte changes how the mask is aligned; until that transform
-       is verified, reject non-zero offsets instead of drawing shifted pixels. */
+    uint32_t mask = dev->gfx.grm_mask >> offset;
     /* Transparent text leaves clear bits untouched. Opaque 1bpp
        expansion (0xA000) uses the same foreground bit polarity. */
     if (dev->gfx.grm_mode == 0x2000u) {
         for (i = 0; i < w; i++)
-            if ((dev->gfx.grm_mask >> i) & 1u)
+            if ((mask >> i) & 1u)
                 cobalt_gfx_surf_write(dev, pb_d, wc_d, xa + (int) i, y0, (uint8_t) (dev->gfx.grm_color1 & 0xFFu));
     } else {
         for (i = 0; i < w; i++) {
-            uint8_t col = ((dev->gfx.grm_mask >> i) & 1u) ?
+            uint8_t col = ((mask >> i) & 1u) ?
                           (uint8_t) dev->gfx.grm_color1 : (uint8_t) dev->gfx.grm_color0;
             cobalt_gfx_blit_pixel(dev, pb_d, wc_d, xa + (int) i, y0, col);
         }
@@ -628,6 +642,14 @@ cobalt_gfx_exec_user(co_t *dev, uint32_t slot, uint32_t desc)
             dev->gfx.grm_nverts = 0;
         } else if (w == 0x04640020u) {
             dev->gfx.grm_mask_ctl = cobalt_gfx_payload_word(dev, slot, i + 1u);
+        } else if (w == 0x98250160u) {
+            /* Only the single-rectangle form has two valid coordinates.
+               The remaining slots may contain previous packet data. */
+            dev->gfx.grm_clip_enabled = cobalt_gfx_payload_word(dev, slot, i + 1u) == 0x08000000u;
+            if (dev->gfx.grm_clip_enabled) {
+                dev->gfx.grm_clip_min = cobalt_gfx_payload_word(dev, slot, i + 2u);
+                dev->gfx.grm_clip_max = cobalt_gfx_payload_word(dev, slot, i + 3u);
+            }
         } else if (w == 0x9845B020u) {
             dev->gfx.grm_origin = cobalt_gfx_payload_word(dev, slot, i + 1u);
         } else if (w == 0x18A33060u) {
