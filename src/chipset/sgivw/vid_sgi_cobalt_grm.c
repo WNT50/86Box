@@ -205,6 +205,27 @@ cobalt_gfx_surf_write(co_t *dev, uint32_t pb, uint32_t wcols, int x, int y, uint
     cobalt_gfx_tiled_pixel(dev, pb, wcols, (uint32_t) x, (uint32_t) y, col);
 }
 
+/* The logic word persists across draws. Only mode bit 24 enables it.
+   SGCODD combines the monochrome AND mask and the colour XOR image
+   in separate passes before copying the result to the window. */
+static void
+cobalt_gfx_blit_pixel(co_t *dev, uint32_t pb, uint32_t wc, int x, int y, uint8_t src)
+{
+    if (dev->gfx.grm_mode & 0x01000000u) {
+        uint8_t dst;
+
+        if (!cobalt_gfx_surf_read(dev, pb, wc, x, y, &dst))
+            return;
+        switch (dev->gfx.grm_rop) {
+            case 0x10000000u: src &= dst; break;
+            case 0x60000000u: src ^= dst; break;
+            case 0xA0000000u: src = (uint8_t) ~dst; break; /* R2_NOT */
+            default: return;
+        }
+    }
+    cobalt_gfx_surf_write(dev, pb, wc, x, y, src);
+}
+
 static void
 cobalt_gfx_fill_quad(co_t *dev, const float *vx, const float *vy, uint8_t col)
 {
@@ -229,20 +250,23 @@ cobalt_gfx_fill_quad(co_t *dev, const float *vx, const float *vy, uint8_t col)
     y0 = (int) miny; if (y0 < 0) y0 = 0;
     y1 = (int) maxy; if (y1 > 4096) y1 = 4096;
 
-    /* Patterned XOR rectangles (e.g. the keyboard focus outline). */
-    if (dev->gfx.grm_mode == 0x0100C000u && dev->gfx.grm_rop == 0x60000000u) {
+    /* _vFillStip pre-aligns the 8x8 brush and sets 0xC000 independently
+       of the logic enable. _vFillSolid uses color1 for every pixel. */
+    uint32_t mode = dev->gfx.grm_mode;
+    if (mode == 0x0000C000u || mode == 0x0100C000u || mode == 0x01000000u) {
         uint32_t pb, wc;
 
         if (!cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_dst, &pb, &wc))
             return;
         for (y = y0; y < y1; y++) {
-            uint32_t row = dev->gfx.grm_pattern[(y >> 2) & 1] >> ((y & 3) * 8);
+            uint32_t row = 0xffu;
+
+            if (mode & 0x0000C000u)
+                row = dev->gfx.grm_pattern[(y >> 2) & 1] >> ((y & 3) * 8);
             for (x = x0; x < x1; x++) {
-                uint8_t dst;
                 uint8_t src = (row & (1u << (x & 7))) ? col : (uint8_t) dev->gfx.grm_color0;
 
-                if (cobalt_gfx_surf_read(dev, pb, wc, x, y, &dst))
-                    cobalt_gfx_surf_write(dev, pb, wc, x, y, dst ^ src);
+                cobalt_gfx_blit_pixel(dev, pb, wc, x, y, src);
             }
         }
         return;
@@ -292,26 +316,6 @@ cobalt_gfx_f2i(uint32_t u)
 {
     float f = cobalt_gfx_as_float(u);
     return (int) (f >= 0.0f ? f + 0.5f : f - 0.5f);
-}
-
-/* The logic word persists across draws. Only mode bit 24 enables it.
-   SGCODD combines the monochrome AND mask and the colour XOR image
-   in separate passes before copying the result to the window. */
-static void
-cobalt_gfx_blit_pixel(co_t *dev, uint32_t pb, uint32_t wc, int x, int y, uint8_t src)
-{
-    if (dev->gfx.grm_mode & 0x01000000u) {
-        uint8_t dst;
-
-        if (!cobalt_gfx_surf_read(dev, pb, wc, x, y, &dst))
-            return;
-        switch (dev->gfx.grm_rop) {
-            case 0x10000000u: src &= dst; break;
-            case 0x60000000u: src ^= dst; break;
-            default: return;
-        }
-    }
-    cobalt_gfx_surf_write(dev, pb, wc, x, y, src);
 }
 
 /* Emit a 4-vertex 0x18A33068 blit quad.  SGCODD stores each vertex as
