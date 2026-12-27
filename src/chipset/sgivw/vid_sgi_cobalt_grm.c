@@ -219,6 +219,7 @@ cobalt_gfx_blit_pixel(co_t *dev, uint32_t pb, uint32_t wc, int x, int y, uint8_t
         switch (dev->gfx.grm_rop) {
             case 0x10000000u: src &= dst; break;
             case 0x60000000u: src ^= dst; break;
+            case 0x70000000u: src |= dst; break;
             case 0xA0000000u: src = (uint8_t) ~dst; break; /* R2_NOT */
             default: return;
         }
@@ -281,34 +282,36 @@ cobalt_gfx_fill_quad(co_t *dev, const float *vx, const float *vy, uint8_t col)
    0x0B280000 descriptor, code=0, bit 19 marks the special mapping, the
    bits 20:14 field is 32 four-kilobyte pages, and pb=89.  Captured span
    coordinates linearize as byte_offset = y * 2048 + x. */
-static void
-cobalt_gfx_linear_write(co_t *dev, uint32_t tag, uint32_t offset, uint8_t col)
+static int
+cobalt_gfx_linear_addr(co_t *dev, uint32_t tag, uint32_t offset, uint32_t *addr)
 {
     uint32_t descid = (tag >> 19) & 0x3Fu;
     uint32_t dw, pb, pages, tlb_idx, pfn;
     uint64_t pa;
 
     if (descid != 9u)
-        return;
+        return 0;
     dw = dev->gfx.grm_desc[descid];
     if (!dw || ((dw >> 10) & 7u) != 0u || !(dw & 0x00080000u))
-        return;
+        return 0;
 
     pb = dw >> 21;
     pages = (dw >> 14) & 0x7Fu;
     if (!pages || (uint64_t) offset >= (uint64_t) pages * 4096u)
-        return;
+        return 0;
 
     tlb_idx = pb + (offset >> 12);
     if (tlb_idx >= 4096u)
-        return;
+        return 0;
     pfn = dev->gfx.grm_tlb[tlb_idx] & 0xFFFFFFu;
     if (!pfn)
-        return;
+        return 0;
 
     pa = ((uint64_t) pfn << 12) + (offset & 0xFFFu);
-    if (pa < (uint64_t) mem_ram_size())
-        mem_writeb_phys((uint32_t) pa, col);
+    if (pa >= (uint64_t) mem_ram_size())
+        return 0;
+    *addr = (uint32_t) pa;
+    return 1;
 }
 
 static int
@@ -319,7 +322,7 @@ cobalt_gfx_f2i(uint32_t u)
 }
 
 /* Emit a 4-vertex 0x18A33068 blit quad.  SGCODD stores each vertex as
-   (dstX, dstY, srcX, srcY); vertices are ordered TL, TR, BL, BR. */
+   (dstX, dstY, srcX, srcY); overlapping copies can reverse either axis. */
 static void
 cobalt_gfx_exec_quad68(co_t *dev)
 {
@@ -331,15 +334,30 @@ cobalt_gfx_exec_quad68(co_t *dev)
         int reverse_y, reverse_x;
         uint64_t pixels;
 
-        if (dev->gfx.grm_draw_cmd != 0x80000000u ||
+        uint32_t cmd = dev->gfx.grm_draw_cmd;
+        if ((cmd != 0x80000000u && (cmd & ~0x600u) != 0x80000100u) ||
             (dev->gfx.grm_mode & ~0x01000000u) != 0x000C0000u)
             return;
 
+        /* _vCopyBlt can emit the Y edge first for horizontal scrolling.
+           Use the actual edges to normalize both sets of endpoints. */
+        int y_first = (cmd & 0x100u) && dev->gfx.grm_qu[0][0] == dev->gfx.grm_qu[1][0];
+        int flip = 0;
+        if (cmd & 0x100u) {
+            if (cobalt_gfx_f2i(dev->gfx.grm_qu[0][0]) > cobalt_gfx_f2i(dev->gfx.grm_qu[3][0]))
+                flip |= 1;
+            if (cobalt_gfx_f2i(dev->gfx.grm_qu[0][1]) > cobalt_gfx_f2i(dev->gfx.grm_qu[3][1]))
+                flip |= 2;
+        }
         for (row = 0; row < 4; row++) {
-            dx[row] = cobalt_gfx_f2i(dev->gfx.grm_qu[row][0]);
-            dy[row] = cobalt_gfx_f2i(dev->gfx.grm_qu[row][1]);
-            sx[row] = cobalt_gfx_f2i(dev->gfx.grm_qu[row][2]);
-            sy[row] = cobalt_gfx_f2i(dev->gfx.grm_qu[row][3]);
+            int idx = row ^ flip;
+            if (y_first && (idx == 1 || idx == 2))
+                idx = 3 - idx;
+            const uint32_t *v = dev->gfx.grm_qu[idx];
+            dx[row] = cobalt_gfx_f2i(v[0]);
+            dy[row] = cobalt_gfx_f2i(v[1]);
+            sx[row] = cobalt_gfx_f2i(v[2]);
+            sy[row] = cobalt_gfx_f2i(v[3]);
         }
 
         /* Reject non-rectangular, scaled, flipped, or fractional geometry until
@@ -412,44 +430,41 @@ cobalt_gfx_exec_quad68(co_t *dev)
     }
 }
 
-/* Transfer one captured 0x20008000 span from a tiled GRM surface into the
-   descid-9 linear DMA buffer.  The driver encodes a flat byte offset in
-   2048-byte coordinate rows and emits 1:1 horizontal source spans. */
+/* _vXferDMA_BS and _vXferDMA_SB encode the linear byte offset
+   as (x + 2048*y). Each vertex pair describes one horizontal span. */
 static void
 cobalt_gfx_exec_dma68(co_t *dev)
 {
-    uint32_t pb_s, wc_s;
-    int dst_x0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][0]);
-    int dst_y0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][1]);
-    int src_x0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][2]);
-    int src_y0 = cobalt_gfx_f2i(dev->gfx.grm_qu[0][3]);
-    int dst_x1 = cobalt_gfx_f2i(dev->gfx.grm_qu[1][0]);
-    int dst_y1 = cobalt_gfx_f2i(dev->gfx.grm_qu[1][1]);
-    int src_x1 = cobalt_gfx_f2i(dev->gfx.grm_qu[1][2]);
-    int src_y1 = cobalt_gfx_f2i(dev->gfx.grm_qu[1][3]);
-    int64_t width64, src_width64;
-    uint64_t dst_offset;
-    int width, i;
+    int upload = ((dev->gfx.grm_tag_src >> 19) & 0x3fu) == 9u;
+    int lin = upload ? 2 : 0;
+    int tile = 2 - lin;
+    uint32_t linear_tag = upload ? dev->gfx.grm_tag_src : dev->gfx.grm_tag_dst;
+    uint32_t tiled_tag = upload ? dev->gfx.grm_tag_dst : dev->gfx.grm_tag_src;
+    uint32_t pb, wc;
+    int lx = cobalt_gfx_f2i(dev->gfx.grm_qu[0][lin]);
+    int ly = cobalt_gfx_f2i(dev->gfx.grm_qu[0][lin + 1]);
+    int tx = cobalt_gfx_f2i(dev->gfx.grm_qu[0][tile]);
+    int ty = cobalt_gfx_f2i(dev->gfx.grm_qu[0][tile + 1]);
+    int64_t width = (int64_t) cobalt_gfx_f2i(dev->gfx.grm_qu[1][lin]) - lx;
 
-    if (dst_y0 < 0 || dst_y0 != dst_y1 || dst_x0 < 0 || dst_x0 >= 2048 ||
-        src_y0 != src_y1 || dst_x1 <= dst_x0 || src_x1 <= src_x0)
-        return;
-    width64 = (int64_t) dst_x1 - dst_x0;
-    src_width64 = (int64_t) src_x1 - src_x0;
-    if (width64 > 4096 || src_width64 != width64)
-        return;
-    width = (int) width64;
-    dst_offset = (uint64_t) (uint32_t) dst_y0 * 2048u + (uint32_t) dst_x0;
-    if (dst_offset + (uint64_t) width > (uint64_t) UINT32_MAX + 1u)
-        return;
-    if (!cobalt_gfx_surf_geom(dev, dev->gfx.grm_tag_src, &pb_s, &wc_s))
+    if (lx < 0 || lx >= 2048 || ly < 0 || ly >= 2 * (int) ((dev->gfx.grm_desc[9] >> 14) & 0x7Fu) ||
+        tx < 0 || ty < 0 || ty >= 2048 ||
+        width <= 0 || width > 4096 || width != (int64_t) cobalt_gfx_f2i(dev->gfx.grm_qu[1][tile]) - tx ||
+        ly != cobalt_gfx_f2i(dev->gfx.grm_qu[1][lin + 1]) ||
+        ty != cobalt_gfx_f2i(dev->gfx.grm_qu[1][tile + 1]) ||
+        !cobalt_gfx_surf_geom(dev, tiled_tag, &pb, &wc) || tx + width > wc * 512u)
         return;
 
-    for (i = 0; i < width; i++) {
+    for (int i = 0; i < width; i++) {
+        uint32_t pa;
         uint8_t pixel;
 
-        if (cobalt_gfx_surf_read(dev, pb_s, wc_s, src_x0 + i, src_y0, &pixel))
-            cobalt_gfx_linear_write(dev, dev->gfx.grm_tag_dst, (uint32_t) (dst_offset + (uint32_t) i), pixel);
+        if (!cobalt_gfx_linear_addr(dev, linear_tag, (uint32_t) (ly * 2048 + lx + i), &pa))
+            continue;
+        if (upload)
+            cobalt_gfx_blit_pixel(dev, pb, wc, tx + i, ty, mem_readb_phys(pa));
+        else if (cobalt_gfx_surf_read(dev, pb, wc, tx + i, ty, &pixel))
+            mem_writeb_phys(pa, pixel);
     }
 }
 
@@ -640,10 +655,10 @@ cobalt_gfx_exec_user(co_t *dev, uint32_t slot, uint32_t desc)
         } else if (w == 0x18A33068u) {
             uint32_t lane;
             uint32_t dst_id = (dev->gfx.grm_tag_dst >> 19) & 0x3Fu;
-            uint32_t dst_desc = (dst_id < 64u) ? dev->gfx.grm_desc[dst_id] : 0;
+            uint32_t src_id = (dev->gfx.grm_tag_src >> 19) & 0x3Fu;
             int dma_span = dev->gfx.grm_draw_cmd == 0x20008000u &&
-                           dev->gfx.grm_src_mode == 0x62000000u && dst_id == 9u && dst_desc &&
-                           ((dst_desc >> 10) & 7u) == 0u && (dst_desc & 0x00080000u);
+                           dev->gfx.grm_src_mode == 0x62000000u &&
+                           ((dst_id == 9u) != (src_id == 9u));
 
             dev->gfx.grm_solid_active = 0;
             if (dma_span) {
