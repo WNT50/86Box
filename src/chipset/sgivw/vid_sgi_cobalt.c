@@ -484,7 +484,7 @@ cobalt_gfx_init(co_t *dev)
 {
     /* Modelled service time per descriptor, not a measured clock.
        Zero selects the batch scheduler for timing comparisons. */
-    dev->gfx.packet_us = 10;
+    dev->gfx.packet_us = 20;
     const char *delay = getenv("COBALT_GRM_PACKET_US");
     if (delay && *delay) {
         char *end;

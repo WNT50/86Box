@@ -294,6 +294,26 @@ cobalt_gfx_f2i(uint32_t u)
     return (int) (f >= 0.0f ? f + 0.5f : f - 0.5f);
 }
 
+/* The logic word persists across draws. Only mode bit 24 enables it.
+   SGCODD combines the monochrome AND mask and the colour XOR image
+   in separate passes before copying the result to the window. */
+static void
+cobalt_gfx_blit_pixel(co_t *dev, uint32_t pb, uint32_t wc, int x, int y, uint8_t src)
+{
+    if (dev->gfx.grm_mode & 0x01000000u) {
+        uint8_t dst;
+
+        if (!cobalt_gfx_surf_read(dev, pb, wc, x, y, &dst))
+            return;
+        switch (dev->gfx.grm_rop) {
+            case 0x10000000u: src &= dst; break;
+            case 0x60000000u: src ^= dst; break;
+            default: return;
+        }
+    }
+    cobalt_gfx_surf_write(dev, pb, wc, x, y, src);
+}
+
 /* Emit a 4-vertex 0x18A33068 blit quad.  SGCODD stores each vertex as
    (dstX, dstY, srcX, srcY); vertices are ordered TL, TR, BL, BR. */
 static void
@@ -307,13 +327,8 @@ cobalt_gfx_exec_quad68(co_t *dev)
         int reverse_y, reverse_x;
         uint64_t pixels;
 
-        /* The driver leaves the 0x40000000 logic word latched after returning
-           to plain copy mode. Never apply this exception with logic enabled. */
         if (dev->gfx.grm_draw_cmd != 0x80000000u ||
-            (dev->gfx.grm_rop != 0u &&
-             !(dev->gfx.grm_mode == 0x000C0000u && dev->gfx.grm_rop == 0x40000000u)))
-            return;
-        if ((dev->gfx.grm_mode & 0x00FFFFFFu) != 0x000C0000u)
+            (dev->gfx.grm_mode & ~0x01000000u) != 0x000C0000u)
             return;
 
         for (row = 0; row < 4; row++) {
@@ -350,7 +365,7 @@ cobalt_gfx_exec_quad68(co_t *dev)
                 uint8_t pixel;
 
                 if (cobalt_gfx_surf_read(dev, pb_s, wc_s, sx[0] + x, sy[0] + y, &pixel))
-                    cobalt_gfx_surf_write(dev, pb_d, wc_d, dx[0] + x, dy[0] + y, pixel);
+                    cobalt_gfx_blit_pixel(dev, pb_d, wc_d, dx[0] + x, dy[0] + y, pixel);
             }
         }
         return;
@@ -468,7 +483,7 @@ cobalt_gfx_exec_seg60(co_t *dev)
         for (i = 0; i < w; i++) {
             uint8_t col = ((dev->gfx.grm_mask >> i) & 1u) ?
                           (uint8_t) dev->gfx.grm_color1 : (uint8_t) dev->gfx.grm_color0;
-            cobalt_gfx_surf_write(dev, pb_d, wc_d, xa + (int) i, y0, col);
+            cobalt_gfx_blit_pixel(dev, pb_d, wc_d, xa + (int) i, y0, col);
         }
     }
 }
