@@ -60,6 +60,17 @@
 #define COM7_ADDR 0x02e0
 #define COM7_IRQ  9
 
+/* NS8250 family device_add_params() encoding: low byte is the chip type from
+   the device definition; bits 8..15 carry physical port + 1 (0 = legacy
+   sequential allocation); bits 16..19 carry IRQ and bits 20..31 I/O base. */
+#define SERIAL_LOCAL_TYPE_MASK  0x000000ff
+#define SERIAL_LOCAL_PORT_MASK  0x0000ff00
+#define SERIAL_LOCAL_PORT_SHIFT 8
+#define SERIAL_PORT_PARAM(port, addr, irq) \
+    ((((uintptr_t) (port) + 1) << SERIAL_LOCAL_PORT_SHIFT) | \
+     (((uintptr_t) (irq) & 0x0f) << 16) | \
+     (((uintptr_t) (addr) & 0xfff) << 20))
+
 /* ------------------------------------------------------------------------ */
 /* Backend interface: the seam between a chip and what is on the other side */
 /* ------------------------------------------------------------------------ */
@@ -262,6 +273,35 @@ typedef struct ser_port_s {
 } ser_port_t;
 
 extern ser_port_t com_ports[SERIAL_MAX];
+
+/* Claim or release a physical COM port slot in com_ports[]; claim succeeds
+   only for an enabled, unclaimed slot. Inline so device sources also link in
+   unit tests that provide their own com_ports[] table. */
+static inline int
+serial_port_claim(int port, serial_endpoint_t *ep, serial_t *serial)
+{
+    if ((port < 0) || (port >= SERIAL_MAX) || (ep == NULL))
+        return 0;
+    if (!com_ports[port].enabled)
+        return 0;
+    if (com_ports[port].ep != NULL)
+        return 0;
+
+    com_ports[port].serial    = serial;
+    com_ports[port].ep        = ep;
+    com_ports[port].hotunplug = CHAR_PORT_DETACHED;
+    return 1;
+}
+
+static inline void
+serial_port_release(int port, serial_endpoint_t *ep)
+{
+    if ((port < 0) || (port >= SERIAL_MAX) || (com_ports[port].ep != ep))
+        return;
+
+    com_ports[port].ep     = NULL;
+    com_ports[port].serial = NULL;
+}
 
 /* Storage for an in-machine device's callbacks; owned by serial_host.c. */
 extern void serial_device_attach(int port);

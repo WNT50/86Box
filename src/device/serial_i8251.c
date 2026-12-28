@@ -690,8 +690,8 @@ i8251_alloc(int port)
     serial_endpoint_init(&dev->ep, dev, &i8251_chip_ops);
     dev->ep.on_attach = i8251_backend_changed;
 
-    if ((port != I8251_PORT_NONE) && (port < SERIAL_MAX) && com_ports[port].enabled)
-        com_ports[port].ep = &dev->ep;
+    if (port != I8251_PORT_NONE)
+        serial_port_claim(port, &dev->ep, NULL);
 
     return dev;
 }
@@ -719,8 +719,8 @@ i8251_close(void *priv)
 
     dev->ep.be = NULL;
 
-    if ((dev->port != I8251_PORT_NONE) && (dev->port < SERIAL_MAX) && (com_ports[dev->port].ep == &dev->ep))
-        com_ports[dev->port].ep = NULL;
+    if (dev->port != I8251_PORT_NONE)
+        serial_port_release(dev->port, &dev->ep);
 
     free(dev);
 }

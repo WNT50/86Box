@@ -841,8 +841,8 @@ scn26x1_init(const device_t *info)
     serial_endpoint_init(&dev->ep, dev, &scn26x1_chip_ops);
     dev->ep.on_attach = scn26x1_backend_changed;
 
-    if ((port >= 0) && (port < SERIAL_MAX) && com_ports[port].enabled)
-        com_ports[port].ep = &dev->ep;
+    if (port >= 0)
+        serial_port_claim(port, &dev->ep, NULL);
 
     return dev;
 }
@@ -863,8 +863,8 @@ scn26x1_close(void *priv)
 
     dev->ep.be = NULL;
 
-    if ((dev->port >= 0) && (dev->port < SERIAL_MAX) && (com_ports[dev->port].ep == &dev->ep))
-        com_ports[dev->port].ep = NULL;
+    if (dev->port >= 0)
+        serial_port_release(dev->port, &dev->ep);
 
     free(dev);
 }

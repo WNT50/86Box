@@ -53,6 +53,13 @@ static void serial_xmit_d_empty_evt(void *priv);
 
 static int next_inst = 0;
 
+static const uint16_t serial_default_addrs[SERIAL_MAX - 1] = {
+    COM1_ADDR, COM2_ADDR, COM3_ADDR, COM4_ADDR, COM5_ADDR, COM6_ADDR, COM7_ADDR
+};
+static const uint8_t serial_default_irqs[SERIAL_MAX - 1] = {
+    COM1_IRQ, COM2_IRQ, COM3_IRQ, COM4_IRQ, COM5_IRQ, COM6_IRQ, COM7_IRQ
+};
+
 #ifdef ENABLE_SERIAL_LOG
 int serial_do_log = ENABLE_SERIAL_LOG;
 
@@ -971,7 +978,7 @@ serial_get_shadow(serial_t *dev)
 void
 serial_remove(serial_t *dev)
 {
-    if (dev == NULL)
+    if ((dev == NULL) || (dev->inst >= SERIAL_MAX))
         return;
 
     if (!com_ports[dev->inst].enabled)
@@ -1007,10 +1014,10 @@ serial_set_irq_line(serial_t *dev, uint8_t irq)
 void
 serial_setup(serial_t *dev, uint16_t addr, uint8_t irq)
 {
-    serial_log("Adding serial port %i at %04X...\n", dev->inst, addr);
-
-    if (dev == NULL)
+    if ((dev == NULL) || (dev->inst >= SERIAL_MAX))
         return;
+
+    serial_log("Adding serial port %i at %04X...\n", dev->inst, addr);
 
     if (!com_ports[dev->inst].enabled)
         return;
@@ -1025,7 +1032,7 @@ serial_setup(serial_t *dev, uint16_t addr, uint8_t irq)
 void
 serial_irq(serial_t *dev, const uint8_t irq)
 {
-    if (dev == NULL)
+    if ((dev == NULL) || (dev->inst >= SERIAL_MAX))
         return;
 
     serial_set_irq_line(dev, com_ports[dev->inst].enabled ? irq : 0xff);
@@ -1185,19 +1192,14 @@ serial_close(void *priv)
 {
     serial_t *dev = (serial_t *) priv;
 
-    if (serial_has_device(dev) || com_ports[dev->inst].char_port.type) {
-        serial_endpoint_detach(&dev->ep);
-        fifo_close(dev->rcvr_fifo);
+    if (dev->inst < SERIAL_MAX) {
+        if (serial_has_device(dev) || com_ports[dev->inst].char_port.type) {
+            serial_endpoint_detach(&dev->ep);
+            fifo_close(dev->rcvr_fifo);
+        }
+
+        serial_port_release(dev->inst, &dev->ep);
     }
-
-    if ((dev->inst < SERIAL_MAX) && (com_ports[dev->inst].ep == &dev->ep))
-        com_ports[dev->inst].ep = NULL;
-
-    /*
-       Needed to avoid a segmentation fault at serial_devices_init() for any serial port
-       that used be enabled and was then disabled.
-     */
-    com_ports[dev->inst].serial = NULL;
 
     free(dev);
 }
@@ -1244,47 +1246,69 @@ serial_init(const device_t *info)
 {
     serial_t *dev = (serial_t *) calloc(1, sizeof(serial_t));
     int orig_inst = next_inst;
+    int explicit_port = ((info->local & SERIAL_LOCAL_PORT_MASK) != 0);
+    int legacy_fixed  = (!explicit_port && ((info->local & 0xFFF00000) != 0));
+    int port;
+    int active = 0;
 
-    if (info->local & 0xFFF00000)
+    if (explicit_port)
+        port = (int) ((info->local & SERIAL_LOCAL_PORT_MASK) >> SERIAL_LOCAL_PORT_SHIFT) - 1;
+    else if (legacy_fixed) {
         next_inst = SERIAL_MAX - 1;
+        port      = next_inst;
+    } else {
+        /* Legacy auto allocation takes the next slot not claimed by an endpoint. */
+        while ((next_inst < SERIAL_MAX) && (com_ports[next_inst].ep != NULL))
+            next_inst++;
+        port = next_inst;
+    }
 
-    dev->inst = next_inst;
+    dev->inst = ((port >= 0) && (port < SERIAL_MAX)) ? port : (SERIAL_MAX - 1);
 
-    if (com_ports[next_inst].enabled || (info->local & 0xFFF00000)) {
-        serial_log("Adding serial port %i...\n", next_inst);
+    if (explicit_port) {
+        if ((port >= 0) && (port < SERIAL_MAX) && com_ports[port].enabled) {
+            serial_endpoint_init(&dev->ep, dev, &serial_chip_ops);
+            dev->ep.on_attach = serial_backend_changed;
+            dev->ep.serial    = dev;
+
+            if (serial_port_claim(port, &dev->ep, dev)) {
+                active    = 1;
+                dev->type = (uint8_t) (info->local & SERIAL_LOCAL_TYPE_MASK);
+            }
+        }
+    } else if (com_ports[dev->inst].enabled || legacy_fixed) {
+        active = 1;
         dev->type = info->local;
 
         serial_endpoint_init(&dev->ep, dev, &serial_chip_ops);
         dev->ep.on_attach = serial_backend_changed;
         dev->ep.serial    = dev;
 
-        com_ports[next_inst].serial    = dev;
-        com_ports[next_inst].ep        = &dev->ep;
-        com_ports[next_inst].hotunplug = CHAR_PORT_DETACHED;
+        com_ports[dev->inst].serial    = dev;
+        com_ports[dev->inst].ep        = &dev->ep;
+        com_ports[dev->inst].hotunplug = CHAR_PORT_DETACHED;
+    }
+
+    if (active) {
+        serial_log("Adding serial port %i...\n", dev->inst);
 
         /* A device that asked for this port before the chip existed gets its
            backend built now. */
-        serial_device_attach(next_inst);
+        serial_device_attach(dev->inst);
 
-        if (info->local & 0xfff00000) {
+        if (explicit_port) {
+            uint16_t addr = (uint16_t) ((info->local >> 20) & 0xfff);
+            uint8_t  irq  = (uint8_t) ((info->local >> 16) & 0xf);
+
+            if (addr != 0)
+                serial_setup(dev, addr, irq);
+        } else if (legacy_fixed) {
             dev->base_address = info->local >> 20;
             dev->irq          = (info->local >> 16) & 0xF;
             io_sethandler(dev->base_address, 0x0008, serial_read, NULL, NULL, serial_write, NULL, NULL, dev);
             next_inst = orig_inst;
-        } else if (next_inst == 6)
-            serial_setup(dev, COM7_ADDR, COM7_IRQ);
-        else if (next_inst == 5)
-            serial_setup(dev, COM6_ADDR, COM6_IRQ);
-        else if (next_inst == 4)
-            serial_setup(dev, COM5_ADDR, COM5_IRQ);
-        else if (next_inst == 3)
-            serial_setup(dev, COM4_ADDR, COM4_IRQ);
-        else if (next_inst == 2)
-            serial_setup(dev, COM3_ADDR, COM3_IRQ);
-        else if (next_inst == 1)
-            serial_setup(dev, COM2_ADDR, COM2_IRQ);
-        else if (next_inst == 0)
-            serial_setup(dev, COM1_ADDR, COM1_IRQ);
+        } else if (port < (SERIAL_MAX - 1))
+            serial_setup(dev, serial_default_addrs[port], serial_default_irqs[port]);
 
         /* Default to 1200,N,7. */
         dev->dlab = 96;
@@ -1313,7 +1337,7 @@ serial_init(const device_t *info)
         serial_reset_port(dev);
     }
 
-    if (!(info->local & 0xfff00000))
+    if (!explicit_port && !legacy_fixed)
         next_inst++;
 
     return dev;
@@ -1339,8 +1363,13 @@ serial_standalone_init(void)
     if ((uart == NULL) || !device_is_valid(serial_board_get_device(serial_board_type), machine))
         return;
 
-    while (next_inst < (SERIAL_MAX - 1))
-        device_add_inst(uart, next_inst + 1);
+    for (int port = next_inst; port < (SERIAL_MAX - 1); port++) {
+        if ((port < 0) || (com_ports[port].ep != NULL))
+            continue;
+        device_add_inst_params(uart, port + 1,
+                               (void *) SERIAL_PORT_PARAM(port, serial_default_addrs[port],
+                                                          serial_default_irqs[port]));
+    }
 }
 
 const device_t ns8250_device = {

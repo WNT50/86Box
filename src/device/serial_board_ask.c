@@ -451,10 +451,8 @@ ask_adapter_init(ask_adapter_t *dev, int secondary)
     /* The counters get the bus clock OSC / 8. */
     dev->clock = ec1834_iochck_range(0x02f8, 0) ? (EC1834_CPU_CLOCK * 3 / 8.0) : (14318184.0 / 8.0);
 
-    for (int i = 0; i < 2; i++) {
-        if (((dev->com + i) < SERIAL_MAX) && com_ports[dev->com + i].enabled)
-            com_ports[dev->com + i].ep = z80sio_endpoint(dev->sio, i);
-    }
+    for (int i = 0; i < 2; i++)
+        serial_port_claim(dev->com + i, z80sio_endpoint(dev->sio, i), NULL);
 }
 
 static void
@@ -513,10 +511,8 @@ ask_close(void *priv)
             continue;
         if (adapter->irq_level)
             picintc(1 << adapter->irq);
-        for (int j = adapter->com; j < (adapter->com + 2); j++) {
-            if ((j < SERIAL_MAX) && (com_ports[j].ep == z80sio_endpoint(adapter->sio, j & 1)))
-                com_ports[j].ep = NULL;
-        }
+        for (int j = adapter->com; j < (adapter->com + 2); j++)
+            serial_port_release(j, z80sio_endpoint(adapter->sio, j & 1));
     }
 
     free(dev);
