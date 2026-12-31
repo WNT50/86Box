@@ -695,7 +695,7 @@ dp8393x_reg_write(dp8393x_t *s, int reg, uint16_t val)
 
         case SONIC_DCR:
             if (s->regs[SONIC_CR] & SONIC_CR_RST)
-                s->regs[reg] = val & 0xbfff;
+                s->regs[reg] = (s->regs[reg] & (SONIC_DCR_USR1 | SONIC_DCR_USR0)) | (val & 0xbcff);
             break;
 
         case SONIC_DCR2:

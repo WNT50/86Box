@@ -71,6 +71,7 @@ typedef struct ibmlana_t {
     int           irq;
     uint8_t       irq_state;
     bool          io_enabled;
+    bool          reset_armed;
     bool          ram_valid;
     bool          link_down;
 } ibmlana_t;
@@ -260,7 +261,7 @@ ibmlana_update_mem(ibmlana_t *dev)
     if (dev->has_rom) {
         mem_mapping_set_addr(&dev->rom_mapping, dev->ram_addr, IBMLANA_ROM_SIZE);
 
-        if (win_on && !(dev->bcmreg & BCMREG_RAMEN))
+        if (win_on && !(dev->bcmreg & BCMREG_RAMEN) && (dev->bcmreg & BCMREG_RAMWIN))
             mem_mapping_enable(&dev->rom_mapping);
         else
             mem_mapping_disable(&dev->rom_mapping);
@@ -371,10 +372,13 @@ ibmlana_reg_writeb(ibmlana_t *dev, uint16_t off, uint8_t val)
     }
 
     if (off == 0x80) {
-        uint8_t old = dev->bcmreg;
         dev->bcmreg = val & (BCMREG_RAMEN | BCMREG_RESET | BCMREG_RAMWIN | BCMREG_IEN);
-        if (!(old & BCMREG_RESET) && (dev->bcmreg & BCMREG_RESET))
+        if (val & BCMREG_RESET) {
+            dev->reset_armed = true;
+        } else if (dev->reset_armed) {
+            dev->reset_armed = false;
             dp8393x_reset(&dev->sonic);
+        }
         ibmlana_update_mem(dev);
         ibmlana_update_irq(dev);
     } else if (off == 0x82) {
@@ -413,18 +417,26 @@ ibmlana_io_writew(uint16_t port, uint16_t val, void *priv)
 static void
 ibmlana_io_set(ibmlana_t *dev, uint16_t base)
 {
-    io_sethandler(base, IBMLANA_IO_RANGE,
-                  ibmlana_io_readb, ibmlana_io_readw, NULL,
-                  ibmlana_io_writeb, ibmlana_io_writew, NULL,
+    io_sethandler(base, 0x80,
+                  NULL, ibmlana_io_readw, NULL,
+                  NULL, ibmlana_io_writew, NULL,
+                  dev);
+    io_sethandler(base + 0x80, IBMLANA_IO_RANGE - 0x80,
+                  ibmlana_io_readb, NULL, NULL,
+                  ibmlana_io_writeb, NULL, NULL,
                   dev);
 }
 
 static void
 ibmlana_io_remove(ibmlana_t *dev, uint16_t base)
 {
-    io_removehandler(base, IBMLANA_IO_RANGE,
-                     ibmlana_io_readb, ibmlana_io_readw, NULL,
-                     ibmlana_io_writeb, ibmlana_io_writew, NULL,
+    io_removehandler(base, 0x80,
+                     NULL, ibmlana_io_readw, NULL,
+                     NULL, ibmlana_io_writew, NULL,
+                     dev);
+    io_removehandler(base + 0x80, IBMLANA_IO_RANGE - 0x80,
+                     ibmlana_io_readb, NULL, NULL,
+                     ibmlana_io_writeb, NULL, NULL,
                      dev);
 }
 
@@ -464,6 +476,7 @@ ibmlana_mca_reset(void *priv)
     ibmlana_t *dev = (ibmlana_t *) priv;
 
     dev->bcmreg = 0;
+    dev->reset_armed = false;
     dp8393x_reset(&dev->sonic);
     ibmlana_update_mem(dev);
     ibmlana_update_irq(dev);
@@ -475,6 +488,8 @@ ibmlana_build_prom(ibmlana_t *dev)
     uint8_t sum = 0;
 
     memset(dev->prom, 0, sizeof(dev->prom));
+    dev->prom[0] = 0xe0;
+    dev->prom[1] = 0xff;
     for (int i = 0; i < 6; i++)
         dev->prom[2 + i] = dev->maclocal[i];
 
@@ -499,9 +514,9 @@ ibmlana_init(const device_t *info)
             ibmlana_log("IBMLANA: unable to load boot ROM %s\n", rom_fn);
     }
 
-    dev->maclocal[0] = 0x08;
-    dev->maclocal[1] = 0x00;
-    dev->maclocal[2] = 0x5a;
+    dev->maclocal[0] = 0x00;
+    dev->maclocal[1] = 0x06;
+    dev->maclocal[2] = 0x29;
 
     mac = device_get_config_mac("mac", -1);
     if (mac & 0xff000000U) {
@@ -522,12 +537,14 @@ ibmlana_init(const device_t *info)
 
     dev->pos_regs[0] = 0xe0;
     dev->pos_regs[1] = 0xff;
+    dev->pos_regs[2] = 0x20;
+    dev->pos_regs[3] = 0x43;
     dev->ram_addr    = 0xc8000U;
     dev->ram_size    = 0x8000U;
     dev->irq         = 5;
 
     dp8393x_init(&dev->sonic, SONIC_SR_DP83934, SONIC_DCR2_MASK_DP83934,
-                 0x0000, false,
+                 SONIC_DCR_USR1 | SONIC_DCR_USR0, false,
                  ibmlana_sonic_mem_read, ibmlana_sonic_mem_write,
                  ibmlana_sonic_irq, dev);
 
@@ -548,6 +565,7 @@ ibmlana_init(const device_t *info)
     dev->sonic.nic = network_attach(dev, dev->maclocal, ibmlana_rx, ibmlana_set_link_state);
 
     mca_add(ibmlana_mca_read, ibmlana_mca_write, ibmlana_mca_feedb, ibmlana_mca_reset, dev);
+    ibmlana_apply_config(dev);
 
     ibmlana_log("IBMLANA: initialized MAC=%02X:%02X:%02X:%02X:%02X:%02X\n",
                 dev->maclocal[0], dev->maclocal[1], dev->maclocal[2],
@@ -596,15 +614,6 @@ static const device_config_t ibmlana_config[] = {
                 .files         = { "" }
             },
             {
-                .name          = "POST/RPL v1.10 (60G3315)",
-                .internal_name = "v110",
-                .bios_type     = BIOS_NORMAL,
-                .files_no      = 1,
-                .local         = 0,
-                .size          = IBMLANA_ROM_SIZE,
-                .files         = { ROM_PATH_IBMLANA_V110, "" }
-            },
-            {
                 .name          = "POST/RPL v2.2 (25H3518)",
                 .internal_name = "v22",
                 .bios_type     = BIOS_NORMAL,
@@ -612,6 +621,15 @@ static const device_config_t ibmlana_config[] = {
                 .local         = 0,
                 .size          = IBMLANA_ROM_SIZE,
                 .files         = { ROM_PATH_IBMLANA_V22, "" }
+            },
+            {
+                .name          = "POST/RPL v1.10 (60G3315)",
+                .internal_name = "v110",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 1,
+                .local         = 0,
+                .size          = IBMLANA_ROM_SIZE,
+                .files         = { ROM_PATH_IBMLANA_V110, "" }
             },
             { .files_no = 0 }
         }
